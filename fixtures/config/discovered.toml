@@ -1,0 +1,22 @@
+# Written by `agent discover`; do not edit. Values from fixtures/expected-inference.json.
+generated_at = "2026-12-04T15:00:00Z"
+
+[services."TSS Combat Server"]
+role = "server"
+profiles_dir = 'C:\Games\Arma3\A3MasterTSS\Servers\CombatProfile'
+rpt_glob = "arma3server_x64_*.rpt"
+console_log = "Combat_server_<pid>.log"
+game_port = 2330
+query_port = 2331
+
+[services."TSS-HC1"]
+role = "headless_client"
+profiles_dir = 'C:\Games\Arma3\A3MasterTSS\Servers\hc1'
+rpt_glob = "arma3server_x64_*.rpt"
+connects_to_port = 2330
+
+[services."TSS-HC2"]
+role = "headless_client"
+profiles_dir = 'C:\Games\Arma3\A3MasterTSS\Servers\hc2'
+rpt_glob = "arma3server_x64_*.rpt"
+connects_to_port = 2330

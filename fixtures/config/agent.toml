@@ -1,0 +1,11 @@
+# The owner's agent config (hand-edited). Example for the TSS host.
+site_url = "https://tactical-stealth-squad.de"
+
+[allowlist]
+match = "glob"
+include = ["TSS*"]
+
+[instances.tss-combat]
+label = "TSS Combat"
+server = "TSS Combat Server"
+headless = ["TSS-HC1", "TSS-HC2"]

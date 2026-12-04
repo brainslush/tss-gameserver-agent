@@ -9,3 +9,12 @@ version.workspace = true
 workspace = true
 
 [dependencies]
+agent-protocol = { path = "../protocol" }
+toml = { workspace = true }
+url = { workspace = true }
+serde = { workspace = true }
+globset = { workspace = true }
+regex = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

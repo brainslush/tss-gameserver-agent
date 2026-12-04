@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - Never parse localized Windows text (German host). Use exit codes, numeric states, structured output, and format timestamps as ISO 8601.
-- Allowlist: matched against the SCM **service name**, case-insensitive, anchored, default deny, checked server-side on **every** operation, including log access. Default config `include: ["TSS*"]`, `alwaysExclude: ["Servy"]`.
+- Allowlist: matched against the SCM **service name**, case-insensitive, anchored, default deny, checked server-side on **every** operation, including log access. Default `agent.toml`: `[allowlist] match = "glob"`, `include = ["TSS*"]`. No built-in exclusions (Servy is removed from the host). Config is TOML: `agent.toml` (owner) and `discovered.toml` (written by `agent discover`), see `docs/superpowers/specs/2026-12-04-g3-config-allowlist-design.md`.
 - No secret leaves the Windows host: HC `-password=`, `server.cfg` contents, FireDaemon exports. Exports go to a private temp dir and are deleted immediately. Redact `(-password=)\S+` and `(?im)^(\s*(password|passwordAdmin|serverCommandPassword)\s*=\s*).*$` on everything served.
 - Never take a file path from a client. Logs are addressed as `(service id, log kind, file id)`. Never serve `*.cfg`.
 - Never kill `arma3server_x64.exe`. Stop only through the SCM.
@@ -107,7 +107,7 @@
 ### #G3 Config and allowlist
 `context:core` `type:feature`
 **Files:** `crates/core/src/{config,allowlist}.rs`, `fixtures/config/*.yaml`
-**Scope:** Parse `agent.yaml`: `services.match (glob|regex)`, `include`, `exclude`, `alwaysExclude`; `instances` (label, server, headless); discovered `services` entries (role, profiles dir, RPT glob, console-log pattern, game port, query port, instance); `site_url`; `rate_limits`. `Allowlist::permits(&self, service_name: &str) -> bool`: case-insensitive, regexes anchored by the parser (wrap in `^(?:…)$` unless already anchored), `alwaysExclude` always wins.
+**Scope (as planned; built as TOML, see the G3 design):** Parse `agent.yaml`: `services.match (glob|regex)`, `include`, `exclude`, `alwaysExclude`; `instances` (label, server, headless); discovered `services` entries (role, profiles dir, RPT glob, console-log pattern, game port, query port, instance); `site_url`; `rate_limits`. `Allowlist::permits(&self, service_name: &str) -> bool`: case-insensitive, regexes anchored by the parser (wrap in `^(?:…)$` unless already anchored), `alwaysExclude` always wins.
 **Acceptance:** On `fixtures/scm/all-managed-services.txt`, the default config permits exactly `TSS Combat Server`, `TSS-HC1` and `TSS-HC2`, and nothing else (not `Servy-TSS-*`, not `Clone-1-of-TSS Combat Server`, not `Servy`). proptest: anything that matches `alwaysExclude` is never permitted.
 **Depends on:** #G1
 
@@ -144,7 +144,7 @@
 ### #G8 `agent discover`
 `context:agent` `type:feature`
 **Files:** `crates/agent/src/discover/{mod,export,acl}.rs`
-**Scope:** Must run elevated (check the token, refuse otherwise). For each allowlisted FireDaemon service (PathName matches `FireDaemon\.exe"?\s+-s`): `FireDaemon.exe --export "<name>" "<private temp>\<random>.xml"` (temp dir ACL: Administrators + SYSTEM only), parse, delete immediately (also on error, via a drop guard), infer (#G5), and write `agent.yaml` atomically while keeping the hand-written `instances` and allowlist sections. Grant the agent account (`NT SERVICE\tss-gameserver-agent`) `SERVICE_QUERY_STATUS | SERVICE_START | SERVICE_STOP | SERVICE_INTERROGATE` on exactly these services, and read access on their profile dirs. Print every change. `--dry-run` prints the changes and makes none.
+**Scope:** Must run elevated (check the token, refuse otherwise). For each allowlisted FireDaemon service (PathName matches `FireDaemon\.exe"?\s+-s`): `FireDaemon.exe --export "<name>" "<private temp>\<random>.xml"` (temp dir ACL: Administrators + SYSTEM only), parse, delete immediately (also on error, via a drop guard), infer (#G5), and write `discovered.toml` atomically (replaced whole; `agent.toml` is never touched). Grant the agent account (`NT SERVICE\tss-gameserver-agent`) `SERVICE_QUERY_STATUS | SERVICE_START | SERVICE_STOP | SERVICE_INTERROGATE` on exactly these services, and read access on their profile dirs. Print every change. `--dry-run` prints the changes and makes none.
 **Acceptance:** Unit tests on the export/parse/infer path with fixture XMLs and a fake CLI runner. The temp file is gone after both success and a parse error. `--dry-run` makes no changes (fake ACL writer records zero calls). On the Windows runner: the DACL is set on a dummy service and the account can start it but not change its config.
 **Depends on:** #G5, #G7
 

@@ -1,0 +1,54 @@
+//! The raw shape of `agent.toml`, as written by the owner.
+
+use std::collections::BTreeMap;
+
+use agent_protocol::{InstanceId, ServiceId};
+use serde::Deserialize;
+
+use crate::MatchMode;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RawAgent {
+    pub site_url: String,
+    pub allowlist: RawAllowlist,
+    #[serde(default)]
+    pub instances: BTreeMap<InstanceId, RawInstance>,
+    #[serde(default)]
+    pub rate_limits: RawRateLimits,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RawAllowlist {
+    #[serde(rename = "match")]
+    pub mode: MatchMode,
+    pub include: Vec<String>,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RawInstance {
+    pub label: String,
+    pub server: ServiceId,
+    #[serde(default)]
+    pub headless: Vec<ServiceId>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(super) struct RawRateLimits {
+    pub per_service_per_minute: u32,
+    pub global_per_minute: u32,
+}
+
+impl Default for RawRateLimits {
+    fn default() -> Self {
+        Self {
+            per_service_per_minute: 6,
+            global_per_minute: 20,
+        }
+    }
+}

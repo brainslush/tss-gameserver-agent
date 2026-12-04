@@ -5,3 +5,7 @@ extend-exclude = [
     "fixtures/",
     "docs/handoff.md",
 ]
+
+[default.extend-words]
+# The deliberate typo used to test that unknown config keys are rejected (#3).
+inculde = "inculde"

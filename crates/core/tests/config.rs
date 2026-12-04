@@ -1,0 +1,209 @@
+//! Loading and checking `agent.toml` and `discovered.toml`.
+#![expect(
+    clippy::unwrap_used,
+    reason = "test helpers build IDs from valid literals"
+)]
+
+use std::path::Path;
+
+use agent_core::config::DiscoveredService;
+use agent_core::{Config, ConfigError, Problem};
+use agent_protocol::ServiceId;
+
+const AGENT: &str = r#"
+site_url = "https://tactical-stealth-squad.de"
+[allowlist]
+match = "glob"
+include = ["TSS*"]
+[instances.tss-combat]
+label = "TSS Combat"
+server = "TSS Combat Server"
+headless = ["TSS-HC1", "TSS-HC2"]
+"#;
+
+fn id(s: &str) -> ServiceId {
+    ServiceId::try_from(s).unwrap()
+}
+
+fn problems(agent: &str, discovered: Option<&str>) -> Vec<Problem> {
+    match Config::parse(agent, discovered) {
+        Err(ConfigError::Invalid(p)) => p,
+        other => panic!("expected Invalid, got {other:?}"),
+    }
+}
+
+#[test]
+fn fixture_config_loads() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/config");
+    let config = Config::load(&dir).unwrap();
+    assert_eq!(config.site_host(), "tactical-stealth-squad.de");
+    assert_eq!(config.instances().len(), 1);
+    let instance = config.instances().values().next().unwrap();
+    assert_eq!(instance.server(), &id("TSS Combat Server"));
+    assert_eq!(instance.headless().len(), 2);
+    assert_eq!(config.rate_limits().per_service_per_minute(), 6);
+    assert_eq!(config.rate_limits().global_per_minute(), 20);
+    let discovered = config.discovered().unwrap();
+    assert_eq!(discovered.services().len(), 3);
+    assert!(matches!(
+        discovered.services()[&id("TSS Combat Server")],
+        DiscoveredService::Server {
+            game_port: 2330,
+            query_port: 2331,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn missing_discovered_is_fine() {
+    let config = Config::parse(AGENT, None).unwrap();
+    assert!(config.discovered().is_none());
+}
+
+#[test]
+fn unknown_key_names_it() {
+    let text = AGENT.replace(
+        "include = [\"TSS*\"]",
+        "include = [\"TSS*\"]\ninculde = [\"x\"]",
+    );
+    match Config::parse(&text, None) {
+        Err(ConfigError::Toml { file, message }) => {
+            assert_eq!(file, "agent.toml");
+            assert!(message.contains("inculde"), "{message}");
+        }
+        other => panic!("expected Toml error, got {other:?}"),
+    }
+}
+
+#[test]
+fn unknown_key_in_discovered_is_rejected() {
+    let discovered = r#"
+generated_at = "x"
+[services."TSS-HC1"]
+role = "headless_client"
+profiles_dir = 'C:\a'
+rpt_glob = "*.rpt"
+connects_to_port = 2330
+password = "oops"
+"#;
+    assert!(matches!(
+        Config::parse(AGENT, Some(discovered)),
+        Err(ConfigError::Toml {
+            file: "discovered.toml",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn http_site_is_rejected() {
+    let text = AGENT.replace("https://", "http://");
+    assert_eq!(problems(&text, None), vec![Problem::SiteNotHttps]);
+}
+
+#[test]
+fn zero_rate_limit_is_rejected() {
+    let text = format!("{AGENT}\n[rate_limits]\nglobal_per_minute = 0\n");
+    assert_eq!(
+        problems(&text, None),
+        vec![Problem::BadRateLimit {
+            field: "global_per_minute"
+        }]
+    );
+}
+
+#[test]
+fn instance_member_outside_allowlist() {
+    let text = AGENT.replace("\"TSS-HC2\"]", "\"ASG-HC1\"]");
+    assert_eq!(
+        problems(&text, None),
+        vec![Problem::NotPermitted {
+            service: id("ASG-HC1"),
+            used_in: "instance"
+        }]
+    );
+}
+
+#[test]
+fn discovered_service_outside_allowlist() {
+    let discovered = r#"
+generated_at = "x"
+[services."ASG-HC1"]
+role = "headless_client"
+profiles_dir = 'C:\a'
+rpt_glob = "*.rpt"
+connects_to_port = 2330
+"#;
+    assert_eq!(
+        problems(AGENT, Some(discovered)),
+        vec![Problem::NotPermitted {
+            service: id("ASG-HC1"),
+            used_in: "discovered"
+        }]
+    );
+}
+
+#[test]
+fn service_in_two_instances() {
+    let text = format!("{AGENT}\n[instances.other]\nlabel = \"Other\"\nserver = \"TSS-HC1\"\n");
+    assert_eq!(
+        problems(&text, None),
+        vec![Problem::InTwoInstances {
+            service: id("TSS-HC1")
+        }]
+    );
+}
+
+#[test]
+fn server_slot_holds_a_headless_client() {
+    let discovered = r#"
+generated_at = "x"
+[services."TSS Combat Server"]
+role = "headless_client"
+profiles_dir = 'C:\a'
+rpt_glob = "*.rpt"
+connects_to_port = 2330
+"#;
+    let p = problems(AGENT, Some(discovered));
+    assert!(
+        p.iter()
+            .any(|p| matches!(p, Problem::ServerIsNotAServer { .. })),
+        "{p:?}"
+    );
+}
+
+#[test]
+fn all_problems_are_reported() {
+    let text = format!("{AGENT}\n[rate_limits]\nglobal_per_minute = 0\n")
+        .replace("https://", "http://")
+        .replace("\"TSS-HC2\"]", "\"ASG-HC1\"]");
+    assert_eq!(problems(&text, None).len(), 3);
+}
+
+#[test]
+fn relative_or_dotted_paths_are_rejected() {
+    for path in [r"Servers\hc1", r"C:\a\..\b"] {
+        let discovered = format!(
+            "generated_at = \"x\"\n[services.\"TSS-HC1\"]\nrole = \"headless_client\"\nprofiles_dir = '{path}'\nrpt_glob = \"*.rpt\"\nconnects_to_port = 2330\n"
+        );
+        assert_eq!(
+            problems(AGENT, Some(&discovered)),
+            vec![Problem::BadPath {
+                service: id("TSS-HC1"),
+                path: path.to_owned()
+            }]
+        );
+    }
+}
+
+#[test]
+fn invalid_regex_is_a_problem() {
+    let text = AGENT
+        .replace("\"glob\"", "\"regex\"")
+        .replace("[\"TSS*\"]", "[\"TSS(\"]");
+    assert!(matches!(
+        problems(&text, None).as_slice(),
+        [Problem::Allowlist(_)]
+    ));
+}
