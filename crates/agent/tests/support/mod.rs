@@ -116,8 +116,11 @@ impl ServerConn {
 pub struct Seen {
     /// When each WebSocket connection was accepted.
     pub connections: Vec<Instant>,
-    /// TLS handshakes that failed.
-    pub tls_failures: usize,
+    /// Connections that never became a WebSocket: the TLS or the upgrade
+    /// handshake failed. (`SChannel` clients check the server certificate only
+    /// after the TLS handshake, so on Windows a rejected certificate shows up
+    /// as a failed upgrade.)
+    pub failed_handshakes: usize,
 }
 
 pub struct TestServer {
@@ -170,10 +173,11 @@ impl TestServer {
                     let script = Arc::clone(&script);
                     tokio::spawn(async move {
                         let Ok(tls) = acceptor.accept(tcp).await else {
-                            seen.lock().unwrap().tls_failures += 1;
+                            seen.lock().unwrap().failed_handshakes += 1;
                             return;
                         };
                         let Ok(ws) = tokio_tungstenite::accept_async(tls).await else {
+                            seen.lock().unwrap().failed_handshakes += 1;
                             return;
                         };
                         let index = {
@@ -197,8 +201,8 @@ impl TestServer {
         self.seen.lock().unwrap().connections.clone()
     }
 
-    pub fn tls_failures(&self) -> usize {
-        self.seen.lock().unwrap().tls_failures
+    pub fn failed_handshakes(&self) -> usize {
+        self.seen.lock().unwrap().failed_handshakes
     }
 }
 

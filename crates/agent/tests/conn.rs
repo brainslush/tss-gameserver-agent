@@ -287,6 +287,6 @@ async fn wrong_host_certificate_fails_before_hello() {
     let server = TestServer::start(|conn, _| conn.drain()).await;
     let url = Url::parse(&format!("wss://127.0.0.1:{}/agent/ws", server.port)).unwrap();
     let _agent = start_agent(url, AgentKey::generate().unwrap(), Unsupported);
-    assert!(eventually(Duration::from_secs(1), || server.tls_failures() >= 2).await);
+    assert!(eventually(Duration::from_secs(1), || server.failed_handshakes() >= 2).await);
     assert_eq!(server.connections().len(), 0);
 }
