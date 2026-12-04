@@ -253,8 +253,10 @@ async fn no_hello_answer_times_out() {
     let server = TestServer::start(|conn, _| conn.drain()).await;
     let _agent = start_agent(server.url(), AgentKey::generate().unwrap(), Unsupported);
     assert!(eventually(LIMIT, || server.connections().len() >= 2).await);
-    // The 300 ms timeout starts just before the connection is accepted.
-    assert!(gap_ms(&server) >= 250, "{} ms", gap_ms(&server));
+    // The 300 ms timeout covers connect and TLS too, and the server records a connection only
+    // after TLS (slow under SChannel), so the gap is under 300 ms. Without the wait the agent
+    // would reconnect after the 20 ms backoff.
+    assert!(gap_ms(&server) >= 150, "{} ms", gap_ms(&server));
 }
 
 #[tokio::test]
