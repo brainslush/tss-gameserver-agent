@@ -7,6 +7,7 @@ Real output from the production Windows host (2026-12-03/04), copied from the ha
 - Files keep their exact bytes (CRLF, BOMs): `.gitattributes` marks `fixtures/**` as `-text`.
 - `expected-inference.json` holds the test vectors for the inference (#5).
 - `config/` is ours, not host output: example `agent.toml` and `discovered.toml` (#3).
+- `agent-host`'s mock compiles `scm/`, `config/` and `arma/` in (`include_str!`); renaming them breaks the build.
 - `tls/` is ours: a test-only CA and `localhost` certificate for the connection tests (see `tls/README.md`).
 
 ## Edits to the handoff material

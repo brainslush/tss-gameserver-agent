@@ -1,0 +1,187 @@
+//! The host backend port: what the agent asks of the host, as raw facts.
+//!
+//! The port reports what the Windows service manager, the process table, the file system and
+//! an A2S query say. It never decides panel states (Listening, Online, headless-client states):
+//! those are derived from these facts in `agent-core`, so the same logic runs against the mock
+//! and the real host.
+
+use std::fmt;
+use std::io::{Read, Seek};
+use std::net::SocketAddr;
+use std::time::SystemTime;
+
+use agent_core::config::WinPath;
+use agent_protocol::ServiceId;
+
+/// A service's state as the service manager reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScmState {
+    Stopped,
+    StartPending,
+    Running,
+    StopPending,
+}
+
+/// A service's start mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartMode {
+    Auto,
+    Manual,
+    Disabled,
+}
+
+/// What the service manager says about one service right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServiceStatus {
+    pub state: ScmState,
+    pub start_mode: StartMode,
+    /// The service's own process (the FireDaemon wrapper), while it has one.
+    pub pid: Option<u32>,
+}
+
+/// One installed service.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServiceInfo {
+    pub name: ServiceId,
+    pub status: ServiceStatus,
+    /// The service's binary path and arguments, as configured.
+    pub path_name: String,
+}
+
+/// The game process (`arma3server_x64.exe`) under a service's wrapper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GameProcess {
+    pub pid: u32,
+    pub started_at: SystemTime,
+}
+
+/// One entry of a directory listing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirEntry {
+    pub name: String,
+    pub size: u64,
+    pub modified: SystemTime,
+}
+
+/// A game server's answer to an A2S info query.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct A2sInfo {
+    pub map: String,
+    pub players: u8,
+    pub max_players: u8,
+}
+
+/// Why a host call failed.
+///
+/// The service variants mirror the service manager's errors, so the Windows backend maps them
+/// one to one: `NotStopped` is `ERROR_SERVICE_ALREADY_RUNNING`, `NotActive` is
+/// `ERROR_SERVICE_NOT_ACTIVE`, `CannotAcceptControl` is `ERROR_SERVICE_CANNOT_ACCEPT_CTRL`,
+/// `Disabled` is `ERROR_SERVICE_DISABLED`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostError {
+    UnknownService(ServiceId),
+    Disabled,
+    NotStopped,
+    NotActive,
+    CannotAcceptControl,
+    NotFound(String),
+    AccessDenied(String),
+    Io(String),
+}
+
+impl fmt::Display for HostError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownService(s) => write!(f, "no service named `{}`", s.as_str()),
+            Self::Disabled => f.write_str("the service is disabled"),
+            Self::NotStopped => f.write_str("the service is not stopped"),
+            Self::NotActive => f.write_str("the service is not running"),
+            Self::CannotAcceptControl => {
+                f.write_str("the service cannot take that command in its current state")
+            }
+            Self::NotFound(p) => write!(f, "not found: {p}"),
+            Self::AccessDenied(p) => write!(f, "access denied: {p}"),
+            Self::Io(m) => write!(f, "host I/O error: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for HostError {}
+
+/// Everything the agent asks of the host. Calls block; async callers use `spawn_blocking`.
+pub trait HostBackend: Send + Sync {
+    /// An open file, readable while others write, rename or delete it.
+    type File: Read + Seek + Send;
+
+    /// Every installed service (Windows: `EnumServicesStatusExW` plus each service's config).
+    ///
+    /// # Errors
+    /// When the service manager can't be asked.
+    fn services(&self) -> Result<Vec<ServiceInfo>, HostError>;
+
+    /// One service's status (Windows: `QueryServiceStatusEx`, `QueryServiceConfigW`).
+    ///
+    /// # Errors
+    /// `UnknownService`, or when the service manager can't be asked.
+    fn status(&self, service: &ServiceId) -> Result<ServiceStatus, HostError>;
+
+    /// Asks the service manager to start a service (Windows: `StartServiceW`).
+    ///
+    /// # Errors
+    /// `UnknownService`, `Disabled`, `NotStopped`, `AccessDenied`.
+    fn start(&self, service: &ServiceId) -> Result<(), HostError>;
+
+    /// Asks the service manager to stop a service (Windows: `ControlService(SERVICE_CONTROL_STOP)`).
+    ///
+    /// # Errors
+    /// `UnknownService`, `NotActive`, `CannotAcceptControl`, `AccessDenied`.
+    fn stop(&self, service: &ServiceId) -> Result<(), HostError>;
+
+    /// The game process under the service's wrapper, if there is one (Windows: a toolhelp
+    /// snapshot, the child of the wrapper PID).
+    ///
+    /// # Errors
+    /// `UnknownService`, or when the process table can't be read.
+    fn game_process(&self, service: &ServiceId) -> Result<Option<GameProcess>, HostError>;
+
+    /// Whether any process has bound this UDP port (Windows: `GetExtendedUdpTable`).
+    ///
+    /// # Errors
+    /// When the table can't be read.
+    fn udp_port_in_use(&self, port: u16) -> Result<bool, HostError>;
+
+    /// The files in a directory (Windows: `FindFirstFileW`).
+    ///
+    /// # Errors
+    /// `NotFound`, `AccessDenied`, `Io`.
+    fn list_dir(&self, dir: &WinPath) -> Result<Vec<DirEntry>, HostError>;
+
+    /// Opens a file for reading without blocking its writer (Windows: `CreateFileW` with
+    /// `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`).
+    ///
+    /// # Errors
+    /// `NotFound`, `AccessDenied`, `Io`.
+    fn open_shared(&self, file: &WinPath) -> Result<Self::File, HostError>;
+
+    /// Asks a game server for its A2S info; `None` when nothing answers within a second.
+    ///
+    /// # Errors
+    /// When the query can't be sent at all.
+    fn a2s_info(&self, addr: SocketAddr) -> Result<Option<A2sInfo>, HostError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_error_messages_name_the_thing() {
+        let id = ServiceId::try_from("X").unwrap();
+        assert!(HostError::UnknownService(id).to_string().contains('X'));
+        assert!(
+            HostError::NotFound("C:\\a".into())
+                .to_string()
+                .contains("C:\\a")
+        );
+    }
+}

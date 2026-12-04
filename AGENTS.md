@@ -7,7 +7,7 @@ A Windows service that controls the TSS Arma servers and serves their logs to ts
 |---|---|
 | `agent-protocol` (`crates/protocol`) | wire types shared with tss-page; no I/O |
 | `agent-core` (`crates/core`) | config and allowlist, command-line tokenizer, log-path inference, control rules and state model, log parsing, pattern engine, search; pure and platform-independent |
-| `agent-host` (`crates/host`) | the host backend port with the real Windows implementation and the mock fed by `fixtures/` |
+| `agent-host` (`crates/host`) | the host backend port (`HostBackend`) with the real Windows implementation and `mock::MockHost`, which compiles `fixtures/` in and runs on a clock (`ManualClock` in tests) |
 | `agent` (`crates/agent`) | the `tss-gameserver-agent` binary: Windows service, WebSocket client, subcommands |
 | `xtask` | repository tooling: `arch-check` |
 

@@ -26,6 +26,24 @@ impl WinPath {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// The path of `name` inside this directory.
+    ///
+    /// # Errors
+    /// `name` unchanged, when it is empty, `.` or `..`, or contains a separator (`\`, `/`),
+    /// a drive colon or a control character: it must be one plain file or directory name.
+    pub fn join(&self, name: &str) -> Result<Self, String> {
+        let plain = !name.is_empty()
+            && name != "."
+            && name != ".."
+            && !name.contains(['\\', '/', ':'])
+            && !name.chars().any(char::is_control);
+        if !plain {
+            return Err(name.to_owned());
+        }
+        let sep = if self.0.ends_with('\\') { "" } else { "\\" };
+        Ok(Self(format!("{}{sep}{name}", self.0)))
+    }
 }
 
 impl PartialEq for WinPath {
@@ -68,5 +86,30 @@ mod tests {
             assert!(WinPath::parse(bad).is_err(), "{bad}");
         }
         assert!(WinPath::parse("C:\\Games\\Arma3").is_ok());
+    }
+
+    #[test]
+    fn join_appends_a_name() {
+        let dir = WinPath::parse("C:\\Games").unwrap();
+        assert_eq!(dir.join("x.rpt").unwrap().as_str(), "C:\\Games\\x.rpt");
+        let root = WinPath::parse("C:\\").unwrap();
+        assert_eq!(root.join("x").unwrap().as_str(), "C:\\x");
+    }
+
+    #[test]
+    fn join_rejects_separators_and_dots() {
+        let dir = WinPath::parse("C:\\Games").unwrap();
+        for bad in ["a\\b", "a/b", "..", ".", "", "c:x", "a\nb"] {
+            assert!(dir.join(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn join_then_parse_round_trips(name in "[A-Za-z0-9_ .-]{1,30}") {
+            prop_assume!(name != "." && name != "..");
+            let joined = WinPath::parse("C:\\Games").unwrap().join(&name).unwrap();
+            prop_assert_eq!(WinPath::parse(joined.as_str()), Ok(joined));
+        }
     }
 }

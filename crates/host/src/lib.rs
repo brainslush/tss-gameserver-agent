@@ -1,5 +1,14 @@
 //! The host backend: the service manager, processes, files and A2S, as a real Windows implementation and a mock.
 
+mod clock;
+pub mod mock;
+mod port;
+
+pub use clock::{Clock, ManualClock, SystemClock};
+pub use port::{
+    A2sInfo, DirEntry, GameProcess, HostBackend, HostError, ScmState, ServiceInfo, ServiceStatus,
+    StartMode,
+};
 pub mod private_file;
 pub mod sddl;
 pub mod service_sid;

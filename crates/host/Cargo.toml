@@ -16,6 +16,8 @@ unwrap_used = "deny"
 expect_used = "deny"
 
 [dependencies]
+agent-core = { path = "../core" }
+agent-protocol = { path = "../protocol" }
 sha1.workspace = true
 
 [dev-dependencies]
