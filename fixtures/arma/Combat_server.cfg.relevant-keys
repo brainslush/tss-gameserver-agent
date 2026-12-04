@@ -1,0 +1,13 @@
+# Selected keys of C:\Games\Arma3\A3MasterTSS\Servers\Combat\server.cfg (passwords redacted)
+password = "***REDACTED***"; 
+ Password to protect admin access
+passwordAdmin = "***REDACTED***"; 
+hostname="=TSS= Combat Server - www.tactical-stealth-squad.de @ Joined Server";
+maxPlayers=64;
+logfile="Combat_server.log";
+timeStampFormat=full;
+persistent=1;
+headlessClients[]={"127.0.0.1"};
+localClient[]={127.0.0.1};
+disconnectTimeout = 60;
+BattlEye = 0;

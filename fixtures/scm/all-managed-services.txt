@@ -1,0 +1,16 @@
+# Snapshot 2026-12-04, all services managed by FireDaemon or Servy on the host
+# Name | State | StartMode | PathName
+ASG Backup TS                  | Running  | Auto     | "C:\Program Files\FireDaemon Pro\FireDaemon.exe" -s
+ASG-AntiStasi-Server           | Running  | Auto     | "C:\Program Files\FireDaemon Pro\FireDaemon.exe" -s
+ASG-CUP-Server                 | Running  | Auto     | "C:\Program Files\FireDaemon Pro\FireDaemon.exe" -s
+ASG-HC1                        | Stopped  | Manual   | "C:\Program Files\FireDaemon Pro\FireDaemon.exe" -s
+ASG-HC2                        | Stopped  | Manual   | "C:\Program Files\FireDaemon Pro\FireDaemon.exe" -s
+ASG-HC3                        | Stopped  | Manual   | "C:\Program Files\FireDaemon Pro\FireDaemon.exe" -s
+ASG-WW2-Server                 | Running  | Auto     | "C:\Program Files\FireDaemon Pro\FireDaemon.exe" -s
+Clone-1-of-TSS Combat Server   | Stopped  | Disabled | "C:\Program Files\FireDaemon Pro\FireDaemon.exe" -s
+Servy-ASG-HC3                  | Stopped  | Manual   | "C:\ProgramData\Servy\Servy.Service.CLI.exe" "Servy-ASG-HC3"
+Servy-TSS-Combat               | Stopped  | Manual   | "C:\ProgramData\Servy\Servy.Service.CLI.exe" "Servy-TSS-Combat"
+Servy-TSS-HC2                  | Stopped  | Manual   | "C:\ProgramData\Servy\Servy.Service.CLI.exe" "Servy-TSS-HC2"
+TSS Combat Server              | Running  | Auto     | "C:\Program Files\FireDaemon Pro\FireDaemon.exe" -s
+TSS-HC1                        | Running  | Manual   | "C:\Program Files\FireDaemon Pro\FireDaemon.exe" -s
+TSS-HC2                        | Stopped  | Manual   | "C:\Program Files\FireDaemon Pro\FireDaemon.exe" -s

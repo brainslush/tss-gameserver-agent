@@ -1,0 +1,79 @@
+[
+    {
+        "Name":  "Clone-1-of-TSS Combat Server",
+        "DisplayName":  "FireDaemon Service: ASG/T⁫SS Sahara",
+        "State":  "Stopped",
+        "StartMode":  "Disabled",
+        "DelayedAutoStart":  false,
+        "ProcessId":  0,
+        "StartName":  "LocalSystem",
+        "PathName":  "\"C:\\Program Files\\FireDaemon Pro\\FireDaemon.exe\" -s",
+        "Description":  "ADG/TSS Sahara Server"
+    },
+    {
+        "Name":  "TSS Combat Server",
+        "DisplayName":  "FireDaemon Service: TSS Combat",
+        "State":  "Running",
+        "StartMode":  "Auto",
+        "DelayedAutoStart":  true,
+        "ProcessId":  14624,
+        "StartName":  "LocalSystem",
+        "PathName":  "\"C:\\Program Files\\FireDaemon Pro\\FireDaemon.exe\" -s",
+        "Description":  "TSS Combat Server"
+    },
+    {
+        "Name":  "TSS-HC1",
+        "DisplayName":  "FireDaemon Service: TSS-HC1",
+        "State":  "Running",
+        "StartMode":  "Manual",
+        "DelayedAutoStart":  false,
+        "ProcessId":  15720,
+        "StartName":  "LocalSystem",
+        "PathName":  "\"C:\\Program Files\\FireDaemon Pro\\FireDaemon.exe\" -s",
+        "Description":  "TSS Headless Client 1"
+    },
+    {
+        "Name":  "TSS-HC2",
+        "DisplayName":  "FireDaemon Service: TSS-HC2",
+        "State":  "Stopped",
+        "StartMode":  "Manual",
+        "DelayedAutoStart":  false,
+        "ProcessId":  0,
+        "StartName":  "LocalSystem",
+        "PathName":  "\"C:\\Program Files\\FireDaemon Pro\\FireDaemon.exe\" -s",
+        "Description":  "TSS Headless Client 2"
+    },
+    {
+        "Name":  "Servy",
+        "DisplayName":  "Servy",
+        "State":  "Running",
+        "StartMode":  "Auto",
+        "DelayedAutoStart":  false,
+        "ProcessId":  580,
+        "StartName":  "LocalSystem",
+        "PathName":  "\"C:\\ProgramData\\Servy\\Servy.Host.exe\"",
+        "Description":  "Serves each Servy service its own configuration and runtime state over a local named pipe, so service accounts never access the Servy database."
+    },
+    {
+        "Name":  "Servy-TSS-HC2",
+        "DisplayName":  "TSS-HC2 (Servy)",
+        "State":  "Stopped",
+        "StartMode":  "Manual",
+        "DelayedAutoStart":  false,
+        "ProcessId":  0,
+        "StartName":  "LocalSystem",
+        "PathName":  "\"C:\\ProgramData\\Servy\\Servy.Service.CLI.exe\" \"Servy-TSS-HC2\"",
+        "Description":  "TSS Headless Client 2 [migrated from FireDaemon \u0027TSS-HC2\u0027]"
+    },
+    {
+        "Name":  "Servy-TSS-Combat",
+        "DisplayName":  "TSS Combat (Servy)",
+        "State":  "Stopped",
+        "StartMode":  "Manual",
+        "DelayedAutoStart":  false,
+        "ProcessId":  0,
+        "StartName":  "LocalSystem",
+        "PathName":  "\"C:\\ProgramData\\Servy\\Servy.Service.CLI.exe\" \"Servy-TSS-Combat\"",
+        "Description":  "TSS Combat Server [migrated from FireDaemon \u0027TSS Combat Server\u0027]"
+    }
+]

@@ -1,0 +1,43 @@
+# Anonymised first 40 lines of C:\Games\Arma3\A3MasterTSS\Servers\CombatProfile\Combat_server_11820.log
+# (server.cfg logfile="Combat_server.log" -> written as Combat_server_<arma PID>.log; UTF-8 WITH BOM; buffered, often empty while running)
+# Player names / SteamIDs / IPs replaced. "headlessclient" and id=HC<pid> are original.
+16:24:37 Game Port: 2330, Steam Query Port: 2331
+16:24:37 Host identity created.
+16:24:37 Server load: FPS 19, memory used: 1619 MB, out: 0 Kbps, in: 0 Kbps, NG:0, G:0, BE-NG:0, BE-G:0, RQ:0, Players: 0 (L:0, R:0, B:0, G:0, D:0), JIP (T:0 Q:0)
+16:28:12 Player1 uses modified data file
+16:28:12 Player Player1 connecting.
+16:28:13 Player Player1 connected (id=76561190000000001).
+16:29:06 Admin logged in, player: Player1, playerUID: 76561190000000001, IP: 203.0.113.10:2304.
+16:29:13 Mission [TSS]_Co08_Contract_Golden_Snatch_v03.tem_anizay read from bank.
+16:29:46 Mission [TSS]_Co08_Contract_Golden_Snatch_v03.tem_anizay read from bank.
+16:31:49 Player headlessclient connecting.
+16:31:49 Player headlessclient connected (id=HC9920).
+16:32:28 Roles assigned.
+16:32:28 Reading mission ...
+16:32:37 Mission read.
+16:51:14 Game started.
+18:31:37 Game finished.
+class Session
+
+{
+
+	mission="[TSS]_Co08_Contract_Golden_Snatch_v03";
+
+	island="tem_anizay";
+
+	gameType="COOP";
+
+	duration=6023.6245;
+
+	class Player1
+
+	{
+
+		name="Player1";
+
+		killsInfantry=24;
+
+		killsSoft=0;
+
+		killsArmor=0;
+

@@ -1,0 +1,17 @@
+# C:\Games\Arma3\A3MasterTSS\Servers\Combat\parameters.cfg (first 16 of ~70 lines; one argument per line, rest are -mod= lines)
+-port=2330
+-config=C:\Games\Arma3\A3MasterTSS\Servers\Combat\server.cfg
+-cfg=C:\Games\Arma3\A3MasterTSS\Servers\Combat\perf.cfg
+-netlog
+-loadMissionToMemory
+-hugepages
+-limitFPS=400
+-bandwidthAlg=2 
+-enableHT
+-mpstatistics
+-networkDiagInterv=60
+-mod="C:\Games\Arma3\MasterRepo\TSS\@[MELB] Mission Enhanced Little Bird"
+-mod="C:\Games\Arma3\MasterRepo\TSS\@ace"
+-mod="C:\Games\Arma3\MasterRepo\TSS\@ACE3 Compatibility for SPS AI AXMC Sniper Rifles"
+-mod="C:\Games\Arma3\MasterRepo\TSS\@ace_noactionmenu"
+-mod="C:\Games\Arma3\MasterRepo\TSS\@ace_nocrosshair"

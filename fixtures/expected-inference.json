@@ -1,0 +1,128 @@
+{
+  "_comment": "Expected results of the log/role inference (README §8.2, §10) for the in-scope services, derived from the real configs on 2026-12-04. Paths are Windows paths; compare case-insensitively. '<pid>' = PID of the running arma3server_x64.exe. Inputs: samples/firedaemon/export-*.xml, samples/servy/export-*.json, samples/arma/*.cfg.*",
+  "services": [
+    {
+      "service": "TSS Combat Server",
+      "manager": "firedaemon",
+      "input": {
+        "executable": "C:\\Games\\Arma3\\A3MasterTSS\\arma3server_x64.exe",
+        "workingDir": "C:\\Games\\Arma3\\A3MasterTSS",
+        "parameters": "-profiles=Servers\\CombatProfile -par=Servers\\Combat\\parameters.cfg"
+      },
+      "expected": {
+        "role": "server",
+        "parFile": "C:\\Games\\Arma3\\A3MasterTSS\\Servers\\Combat\\parameters.cfg",
+        "profilesDir": "C:\\Games\\Arma3\\A3MasterTSS\\Servers\\CombatProfile",
+        "rptGlob": "C:\\Games\\Arma3\\A3MasterTSS\\Servers\\CombatProfile\\arma3server_x64_*.rpt",
+        "serverCfg": "C:\\Games\\Arma3\\A3MasterTSS\\Servers\\Combat\\server.cfg",
+        "consoleLogPattern": "C:\\Games\\Arma3\\A3MasterTSS\\Servers\\CombatProfile\\Combat_server_<pid>.log",
+        "gamePort": 2330,
+        "steamQueryPort": 2331,
+        "timeStampFormat": "full",
+        "instance": "tss-combat"
+      }
+    },
+    {
+      "service": "TSS-HC1",
+      "manager": "firedaemon",
+      "input": {
+        "executable": "C:\\Games\\Arma3\\A3MasterTSS\\arma3server_x64.exe",
+        "workingDir": "C:\\Games\\Arma3\\A3MasterTSS",
+        "parameters": "-client -name=hc1 -par=Servers\\hc1\\mods.cfg -connect=127.0.0.1:2330 -password=***REDACTED*** -profiles=Servers\\hc1"
+      },
+      "expected": {
+        "role": "headless-client",
+        "hcName": "hc1",
+        "parFile": "C:\\Games\\Arma3\\A3MasterTSS\\Servers\\hc1\\mods.cfg",
+        "profilesDir": "C:\\Games\\Arma3\\A3MasterTSS\\Servers\\hc1",
+        "rptGlob": "C:\\Games\\Arma3\\A3MasterTSS\\Servers\\hc1\\arma3server_x64_*.rpt",
+        "consoleLogPattern": null,
+        "connectsTo": { "host": "127.0.0.1", "port": 2330 },
+        "timeStampFormat": "short",
+        "instance": "tss-combat"
+      }
+    },
+    {
+      "service": "TSS-HC2",
+      "manager": "firedaemon",
+      "input": {
+        "executable": "C:\\Games\\Arma3\\A3MasterTSS\\arma3server_x64.exe",
+        "workingDir": "C:\\Games\\Arma3\\A3MasterTSS",
+        "parameters": "-client -name=hc2 -par=Servers\\hc1\\mods.cfg -connect=127.0.0.1:2330 -password=***REDACTED*** -profiles=Servers\\hc2"
+      },
+      "expected": {
+        "role": "headless-client",
+        "hcName": "hc2",
+        "parFile": "C:\\Games\\Arma3\\A3MasterTSS\\Servers\\hc1\\mods.cfg",
+        "_note": "HC2 intentionally reuses hc1's mod list file, but has its own profile dir",
+        "profilesDir": "C:\\Games\\Arma3\\A3MasterTSS\\Servers\\hc2",
+        "rptGlob": "C:\\Games\\Arma3\\A3MasterTSS\\Servers\\hc2\\arma3server_x64_*.rpt",
+        "consoleLogPattern": null,
+        "connectsTo": { "host": "127.0.0.1", "port": 2330 },
+        "timeStampFormat": "short",
+        "instance": "tss-combat"
+      }
+    },
+    {
+      "service": "Clone-1-of-TSS Combat Server",
+      "manager": "firedaemon",
+      "displayNameNote": "Definition displayName is 'ASG/T\u206BSS Sahara' (contains U+206B); SCM DisplayName adds the 'FireDaemon Service: ' prefix",
+      "input": {
+        "executable": "C:\\Games\\Arma3\\A3MasterTSS\\arma3server_x64.exe",
+        "workingDir": "C:\\Games\\Arma3\\A3MasterTSS",
+        "parameters": "-profiles=Servers\\SaharaProfile -par=Servers\\Sahara\\parameters.cfg"
+      },
+      "expected": {
+        "role": "server",
+        "parFile": "C:\\Games\\Arma3\\A3MasterTSS\\Servers\\Sahara\\parameters.cfg",
+        "profilesDir": "C:\\Games\\Arma3\\A3MasterTSS\\Servers\\SaharaProfile",
+        "rptGlob": "C:\\Games\\Arma3\\A3MasterTSS\\Servers\\SaharaProfile\\arma3server_x64_*.rpt",
+        "serverCfg": "C:\\Games\\Arma3\\A3MasterTSS\\Servers\\Sahara\\server.cfg",
+        "consoleLogPattern": "C:\\Games\\Arma3\\A3MasterTSS\\Servers\\SaharaProfile\\Combat_server_<pid>.log",
+        "_note": "Sahara's server.cfg also uses logfile=\"Combat_server.log\" - same stem as TSS Combat, different folder",
+        "gamePort": 2330,
+        "steamQueryPort": 2331,
+        "conflictsWith": ["TSS Combat Server", "Servy-TSS-Combat"],
+        "startMode": "Disabled",
+        "instance": "tss-sahara"
+      }
+    },
+    {
+      "service": "Servy-TSS-Combat",
+      "manager": "servy",
+      "expected": {
+        "role": "server",
+        "sameAs": "TSS Combat Server",
+        "profilesDir": "C:\\Games\\Arma3\\A3MasterTSS\\Servers\\CombatProfile",
+        "servyLogs": {
+          "wrapper": "C:\\ProgramData\\Servy\\logs\\services\\Servy-TSS-Combat\\Servy.Service.log",
+          "stdout": "C:\\ProgramData\\Servy\\logs\\services\\Servy-TSS-Combat\\stdout.log",
+          "stderr": "C:\\ProgramData\\Servy\\logs\\services\\Servy-TSS-Combat\\stderr.log",
+          "preStopHook": "C:\\ProgramData\\Servy\\logs\\services\\Servy-TSS-Combat\\prestop-hook.log"
+        },
+        "instance": "tss-combat"
+      }
+    },
+    {
+      "service": "Servy-TSS-HC2",
+      "manager": "servy",
+      "expected": {
+        "role": "headless-client",
+        "sameAs": "TSS-HC2",
+        "profilesDir": "C:\\Games\\Arma3\\A3MasterTSS\\Servers\\hc2",
+        "servyLogs": {
+          "wrapper": "C:\\ProgramData\\Servy\\logs\\services\\Servy-TSS-HC2\\Servy.Service.log",
+          "stdout": "C:\\ProgramData\\Servy\\logs\\services\\Servy-TSS-HC2\\stdout.log",
+          "stderr": "C:\\ProgramData\\Servy\\logs\\services\\Servy-TSS-HC2\\stderr.log",
+          "preStopHook": "C:\\ProgramData\\Servy\\logs\\services\\Servy-TSS-HC2\\prestop-hook.log"
+        },
+        "instance": "tss-combat"
+      }
+    }
+  ],
+  "rptCurrentFileExample": {
+    "_comment": "Process start time (local) -> RPT name. Verified: Servy-TSS-Combat arma PID 1788 started 2026-12-04 00:41:10 -> arma3server_x64_2026-12-04_00-41-10.rpt",
+    "processStartLocal": "2026-12-04T00:41:10",
+    "rpt": "arma3server_x64_2026-12-04_00-41-10.rpt"
+  }
+}

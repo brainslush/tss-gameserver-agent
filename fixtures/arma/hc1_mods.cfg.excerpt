@@ -1,0 +1,7 @@
+# C:\Games\Arma3\A3MasterTSS\Servers\hc1\mods.cfg (first 6 lines; used by TSS-HC1 AND TSS-HC2 via -par=)
+-hugepages
+-mod="C:\Games\Arma3\MasterRepo\TSS\@[MELB] Mission Enhanced Little Bird"
+-mod="C:\Games\Arma3\MasterRepo\TSS\@ace"
+-mod="C:\Games\Arma3\MasterRepo\TSS\@ACE3 Compatibility for SPS AI AXMC Sniper Rifles"
+-mod="C:\Games\Arma3\MasterRepo\TSS\@ace_noactionmenu"
+-mod="C:\Games\Arma3\MasterRepo\TSS\@ace_nocrosshair"

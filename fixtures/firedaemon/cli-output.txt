@@ -1,0 +1,39 @@
+PS> & "C:\Program Files\FireDaemon Pro\FireDaemon.exe" --list
+ASG Backup TS
+ASG-AntiStasi-Server
+ASG-CUP-Server
+ASG-HC1
+ASG-HC2
+ASG-HC3
+ASG-WW2-Server
+Clone-1-of-TSS Combat Server
+TSS Combat Server
+TSS-HC1
+TSS-HC2
+(exit code 0)
+
+PS> & "C:\Program Files\FireDaemon Pro\FireDaemon.exe" --status TSS-HC1
+Service "TSS-HC1" is in status 'Running'.
+(exit code 0)
+
+PS> & "C:\Program Files\FireDaemon Pro\FireDaemon.exe" --status TSS-HC1 --pid
+Service "TSS-HC1" is in status 'Running'. Service PID: 15720. Program PID: 16928.
+(exit code 0)
+
+PS> & "C:\Program Files\FireDaemon Pro\FireDaemon.exe" --status TSS-HC2
+Service "TSS-HC2" is in status 'Stopped'.
+(exit code 0)
+
+PS> & "C:\Program Files\FireDaemon Pro\FireDaemon.exe" --status NoSuchSvc
+FireDaemon.exe : Error while receiving service 'NoSuchSvc' status.
+In C:\Users\Administrator\AppData\Local\Temp\3\claude\e75293816cf5050a\e8fa516d-966a-433d-ac80-22649e73effc\scratchpad\
+Build-HandoffSamples.ps1:43 Zeichen:10
++     $r = & $fd @c 2>&1 | Out-String
++          ~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (Error while rec...uchSvc' status.:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+
+Error detail: Der angegebene Dienst ist kein installierter Dienst.
+(exit code 1)
+

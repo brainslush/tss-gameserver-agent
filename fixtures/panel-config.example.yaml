@@ -1,0 +1,47 @@
+# ILLUSTRATIVE ONLY - shape and names are up to the implementing session.
+# Shows which knobs the owner asked for / the README requires.
+
+services:
+  # How patterns are interpreted: glob | regex   (owner request: configurable)
+  match: glob
+  # Matched case-insensitively against the Windows SERVICE NAME (SCM key), never the display name.
+  include:
+    - "TSS*"              # TSS Combat Server, TSS-HC1, TSS-HC2
+    - "Servy-TSS-*"       # Servy migration copies
+    - "Clone-*-of-TSS*"   # Sahara (disabled) - owner to confirm in/out
+  exclude: []
+  # Always excluded regardless of patterns (infrastructure):
+  alwaysExclude: ["Servy"]
+
+  # Equivalent regex variant:
+  # match: regex
+  # include: ['^(Servy-)?TSS([ -].*)?$', '^Clone-\d+-of-TSS']
+
+managers:
+  firedaemon:
+    cli: 'C:\Program Files\FireDaemon Pro\FireDaemon.exe'
+    imagePathMatch: 'FireDaemon\.exe"?\s+-s'
+  servy:
+    cli: 'C:\Program Files\Servy\servy-cli.exe'
+    imagePathMatch: 'Servy\.Service\.CLI\.exe'
+    logRoot: 'C:\ProgramData\Servy\logs\services'
+
+# Optional explicit grouping; auto-inference (README section 10) fills the rest.
+instances:
+  tss-combat:
+    label: "TSS Combat"
+    server: ["TSS Combat Server", "Servy-TSS-Combat"]   # migration pair - only one may run
+    headless: ["TSS-HC1", "TSS-HC2", "Servy-TSS-HC2"]
+    a2s: { host: 127.0.0.1, port: 2331 }
+  tss-sahara:
+    label: "TSS Sahara"
+    server: ["Clone-1-of-TSS Combat Server"]
+    conflictsWith: ["tss-combat"]                        # same game port 2330
+
+logs:
+  # Inferred per README section 8.2; overrides possible per service:
+  overrides: {}
+  redact:
+    - '(-password=)\S+'
+    - '(?im)^(\s*(password|passwordAdmin|serverCommandPassword)\s*=\s*).*$'
+  piiVisibleToRoles: ["admin"]      # player names / SteamIDs / IPs

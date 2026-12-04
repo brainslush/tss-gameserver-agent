@@ -1,0 +1,54 @@
+# Excerpt of C:\Games\Arma3\A3MasterTSS\Servers\CombatProfile\arma3server_x64_2026-12-04_00-41-10.rpt
+# Full file: 2889 lines, UTF-8 without BOM, CRLF. Lines 1-30 = header + start; "..." = omitted mod-loading noise; then the complete tail.
+# Lifecycle in this run: started by Servy 00:41:10, HC joined 00:44:00, graceful stop (WM_CLOSE) 00:44:25-00:44:29.
+=====================================================================
+== C:\Games\Arma3\A3MasterTSS\arma3server_x64.exe
+== "C:\Games\Arma3\A3MasterTSS\arma3server_x64.exe" -profiles=Servers\CombatProfile -par=Servers\Combat\parameters.cfg
+
+Original output filename: Arma3Retail_Server_x64
+Exe timestamp: 2026/08/25 11:47:24
+Current time:  2026/12/04 00:41:10
+
+Type: Public
+Build: Stable
+Version: 2.22.154045
+
+Allocator: C:\Games\Arma3\A3MasterTSS\Dll\tbb4malloc_bi_x64.dll [2017.0.0.0] [2017.0.0.0]
+PhysMem: 128 GiB, VirtMem : 131072 GiB, AvailPhys : 105 GiB, AvailVirt : 131068 GiB, AvailPage : 123 GiB, PageSize : 4.0 KiB/2.0 MiB/HasLockMemory, CPUCount : 6
+CPU: Intel(R) Core(TM) i7-8700 CPU @ 3.20GHz
+OS: 10.0.17763 (3)
+=====================================================================
+
+ 0:41:10 SteamAPI initialization failed. Steam features won't be accessible!
+ 0:41:10 Initializing stats manager.
+ 0:41:10 Stats config disabled.
+ 0:41:13 Unsupported language English in stringtable
+ 0:41:13  ➥ Context: z\mts\addons\markers\stringtable.xml
+ 0:41:14 Unsupported language English in stringtable
+ 0:41:14  ➥ Context: ca\language\stringtable.xml
+ 0:41:14 Unsupported language English in stringtable
+ 0:41:14  ➥ Context: CUP\Terrains\cup_terrains_compositions\stringtable.xml
+ 0:41:14 Unsupported language English in stringtable
+ 0:41:14  ➥ Context: CUP\Terrains\cup_terrains_music\stringtable.xml
+ 0:41:14 Item str_a3_c_cfgweapons_h_helmethbk_headset_f0 listed twice
+...
+ 0:41:58 Error: Bone headcutscene doesn't exist in skeleton OFP2_ManSkeleton
+ 0:41:58 MovesType CfgGesturesMale load time 62.0 ms
+ 0:41:58 Loading movesType CfgMovesMaleSdr
+ 0:41:58 Reading cached action map data
+ 0:41:59 Warning: looped for animation: a3\anims_f_epa\data\anim\sdr\cts\custom\a_in\acts_listeningtoradioloop.rtm differs (looped now 1)! MoveName: acts_listeningtoradio_loop
+ 0:41:59 Warning: looped for animation: a3\anims_f_bootcamp\data\anim\sdr\cts\acts_kore_talkingoverradio_loop.rtm differs (looped now 1)! MoveName: acts_kore_talkingoverradio_loop
+ 0:42:00 MovesType CfgMovesMaleSdr load time 1449.0 ms
+2026/12/04,  0:42:00 Initializing Steam server - Game Port: 2330, Steam Query Port: 2331
+2026/12/04,  0:42:00 Steam AppId from steam_appid.txt: 107410
+2026/12/04,  0:42:00 Analytics disabled.
+2026/12/04,  0:42:01 Connected to Steam servers
+2026/12/04,  0:43:00 *** Start: Players Networking Diagnostics ***
+2026/12/04,  0:43:00 *** End: Players Networking Diagnostics ***
+2026/12/04,  0:44:00 *** Start: Players Networking Diagnostics ***
+2026/12/04,  0:44:00   headlessclient bandwidth=<0,0,0> ping=<0,0,0> desync=-2147483648
+2026/12/04,  0:44:00 *** End: Players Networking Diagnostics ***
+2026/12/04,  0:44:27 Deinitialized shape [Class: "C_Soldier_VR_F"; Shape: "a3\characters_f_bootcamp\common\vr_soldier_f.p3d";]
+2026/12/04,  0:44:27 d:\Bis\Source\Stable\Futura\lib\Network\networkServer.cpp ClearNetServer:NOT IMPLEMENTED - briefing!
+2026/12/04,  0:44:29 Memory should be free now.
+2026/12/04,  0:44:29   29824 B not deallocated

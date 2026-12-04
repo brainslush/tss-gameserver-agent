@@ -1,0 +1,6 @@
+# HKLM\SYSTEM\CurrentControlSet\Services\TSS-HC1\RuntimeInfo\ProcessInfo (observed, undocumented)
+ProcessState  REG_DWORD  1       # 1 = program running (observed)
+ProcessID     REG_DWORD  16928   # PID of the game process (child of FireDaemon.exe)
+ProcessMemUse REG_QWORD  2993147904  # bytes
+ProcessCpuUse REG_DWORD  0      # percent (observed 0-100)
+# Key is absent for services whose program never ran / is stopped (observed for TSS-HC2).

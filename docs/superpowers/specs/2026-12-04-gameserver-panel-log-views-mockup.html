@@ -1,0 +1,41 @@
+<h2>Log viewer: two views of the same file</h2>
+<p class="subtitle">TSS Combat Server · arma3server_x64_2026-12-04_00-41-10.rpt · 184 MB · live. Both views use the same groups; you switch with the tabs.</p>
+
+<div class="split">
+  <div class="mockup">
+    <div class="mockup-header">A: Problems (what's going wrong?)</div>
+    <div class="mockup-body" style="font-size:13px">
+      <div class="mock-nav">[ Problems ]  Timeline  |  Errors ▾  Warnings ▾  Noise ▾  |  🔍 search…</div>
+      <table style="width:100%;border-collapse:collapse;margin-top:8px">
+        <tr style="text-align:left;opacity:.7"><th>Count</th><th>Group</th><th>First → last</th><th>Trend</th></tr>
+        <tr style="border-top:1px solid #8884"><td><b>48,213</b></td><td>🔴 Script error: Undefined variable <code>_unit</code><br><small>mission\functions\fn_spawnPatrol.sqf, line 42</small></td><td>00:52 → 03:10</td><td>▁▂▅█▇</td></tr>
+        <tr style="border-top:1px solid #8884"><td><b>9,870</b></td><td>🔴 Script error: Type Object, expected Array<br><small>\x\cba\addons\events\fnc_targetEvent.sqf, line 18</small></td><td>01:14 → 03:09</td><td>▁▁▃▃▃</td></tr>
+        <tr style="border-top:1px solid #8884"><td><b>3,402</b></td><td>🟠 Warning Message: No entry '<code>&lt;*&gt;</code>.model'</td><td>00:41 → 00:42</td><td>█▁▁▁▁</td></tr>
+        <tr style="border-top:1px solid #8884"><td><b>212</b></td><td>🟠 Slow network for player name=<code>&lt;*&gt;</code> … <code>&lt;*&gt;</code> ms<br><small>⚠ 1 ghost HC suspected</small></td><td>01:20 → 03:10</td><td>▁▂▂▂▂</td></tr>
+        <tr style="border-top:1px solid #8884;opacity:.6"><td>2,951</td><td>⚪ Mod loading (collapsed, 41 templates)</td><td>00:41 → 00:42</td><td>█▁▁▁▁</td></tr>
+      </table>
+      <p style="margin-top:8px"><small>Click a group → sample lines, placeholder values (e.g. which <code>_unit</code> callers), "show in timeline".</small></p>
+    </div>
+  </div>
+
+  <div class="mockup">
+    <div class="mockup-header">B: Timeline (what happened when?)</div>
+    <div class="mockup-body" style="font-family:monospace;font-size:12px;line-height:1.6">
+      <div class="mock-nav" style="font-family:sans-serif">Problems  [ Timeline ]  |  ⏵ follow  |  jump to: start · listening · last restart</div>
+      <div>00:41:10 ═══ Server start (cmdline redacted) ═══</div>
+      <div style="opacity:.6">00:41:12 ▸ Mod loading · 2,951 lines folded</div>
+      <div>00:41:59 ✔ Initializing Steam server - Game Port: 2330</div>
+      <div>00:42:00 ✔ Connected to Steam servers</div>
+      <div>00:52:31 Mission TSS_Op_Nightfall.Altis read from bank.</div>
+      <div style="background:#d33a;padding:2px">00:52:44 ▸ 🔴 Undefined variable _unit (fn_spawnPatrol.sqf:42) <b>× 1,204</b> until 00:58:02</div>
+      <div>00:58:03 Player Player7 connected</div>
+      <div style="background:#d33a;padding:2px">00:58:05 ▸ 🔴 Undefined variable _unit (fn_spawnPatrol.sqf:42) <b>× 47,009</b> until 03:10:12</div>
+      <div style="opacity:.6">01:00:00 ▸ Networking diagnostics · 131 blocks folded</div>
+      <div>03:10:15 ✔ Memory should be free now. (clean shutdown)</div>
+    </div>
+  </div>
+</div>
+
+<div class="section" style="margin-top:16px">
+  <p><b>Folded in both views:</b> repeated script-error blocks (by file + line + error), Drain templates for everything else, known Arma noise such as mod loading and diagnostics. Each fold expands back to the raw lines.</p>
+</div>

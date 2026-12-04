@@ -1,0 +1,12 @@
+2026-12-04 02:07:30 id=0 Informationen: Service stopped successfully.
+2026-12-04 02:07:30 id=1000 Informationen: [Servy-ASG-HC3] Child process 'arma3server_x64 (13844)' was forcefully terminated.
+2026-12-04 02:07:30 id=1000 Informationen: [Servy-ASG-HC3] No active descendants found for PID 13844.
+2026-12-04 02:07:30 id=1000 Informationen: [Servy-ASG-HC3] Scanning for top-level descendants of PID 13844...
+2026-12-04 02:07:30 id=1000 Informationen: [Servy-ASG-HC3] Initiating descendant cleanup for PID 13844...
+2026-12-04 02:07:29 id=1000 Informationen: [Servy-ASG-HC3] Graceful shutdown not supported or timed out. Forcing kill: arma3server_x64 (13844)
+2026-12-04 02:07:29 id=2000 Warnung: [Servy-ASG-HC3] Sending Ctrl+C: Failed to attach to 'arma3server_x64 (13844)': Das Handle ist ungültig. (Error: 6)
+2026-12-04 02:07:29 id=1000 Informationen: [Servy-ASG-HC3] Signaling main wrapper process (broadcasts to console group)...
+2026-12-04 02:07:29 id=1000 Informationen: [Servy-ASG-HC3] Pre-stop scan found no active descendants for PID 13844.
+2026-12-04 02:07:29 id=1000 Informationen: [Servy-ASG-HC3] Starting stop sequence for arma3server_x64 (13844) (Timeout: 15000ms)
+2026-12-04 02:07:29 id=1000 Informationen: [Servy-ASG-HC3] No pre-stop executable configured. Skipping.
+2026-12-04 02:07:29 id=1000 Informationen: [Servy-ASG-HC3] Executing teardown for reason: Stop

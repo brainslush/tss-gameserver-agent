@@ -1,0 +1,33 @@
+# Excerpt of C:\Games\Arma3\A3MasterTSS\Servers\hc2\arma3server_x64_2026-12-04_00-36-57.rpt (headless client, short timestamps only)
+# Header, then lines around 'sessionID' (line 3357 = last line written while connected), then the graceful-shutdown tail.
+=====================================================================
+== C:\Games\Arma3\A3MasterTSS\arma3server_x64.exe
+== "C:\Games\Arma3\A3MasterTSS\arma3server_x64.exe" -client -name=hc2 -par=Servers\hc1\mods.cfg -connect=127.0.0.1:2330 -password=***REDACTED*** -profiles=Servers\hc2
+
+Original output filename: Arma3Retail_Server_x64
+Exe timestamp: 2026/08/25 11:47:24
+Current time:  2026/12/04 00:36:57
+
+Type: Public
+Build: Stable
+Version: 2.22.154045
+
+Allocator: C:\Games\Arma3\A3MasterTSS\Dll\tbb4malloc_bi_x64.dll [2017.0.0.0] [2017.0.0.0]
+PhysMem: 128 GiB, VirtMem : 131072 GiB, AvailPhys : 102 GiB, AvailVirt : 131068 GiB, AvailPage : 119 GiB, PageSize : 4.0 KiB/2.0 MiB/HasLockMemory, CPUCount : 6
+CPU: Intel(R) Core(TM) i7-8700 CPU @ 3.20GHz
+OS: 10.0.17763 (3)
+=====================================================================
+
+...
+ 0:37:45 Warning: looped for animation: a3\anims_f_bootcamp\data\anim\sdr\cts\acts_kore_talkingoverradio_loop.rtm differs (looped now 1)! MoveName: acts_kore_talkingoverradio_loop
+ 0:37:46 MovesType CfgMovesMaleSdr load time 1609.0 ms
+ 0:37:46 sessionID: 3a60c523cc11f7d7589504bbb85297e1b491888f
+...
+ 0:37:45 Warning: looped for animation: a3\anims_f_epa\data\anim\sdr\cts\custom\a_in\acts_listeningtoradioloop.rtm differs (looped now 1)! MoveName: acts_listeningtoradio_loop
+ 0:37:45 Warning: looped for animation: a3\anims_f_bootcamp\data\anim\sdr\cts\acts_kore_talkingoverradio_loop.rtm differs (looped now 1)! MoveName: acts_kore_talkingoverradio_loop
+ 0:37:46 MovesType CfgMovesMaleSdr load time 1609.0 ms
+ 0:37:46 sessionID: 3a60c523cc11f7d7589504bbb85297e1b491888f
+ 0:38:21 Deinitialized shape [Class: "C_Soldier_VR_F"; Shape: "a3\characters_f_bootcamp\common\vr_soldier_f.p3d";]
+ 0:38:21 d:\Bis\Source\Stable\Futura\lib\Network\networkServer.cpp ClearNetServer:NOT IMPLEMENTED - briefing!
+ 0:38:23 Memory should be free now.
+ 0:38:23   22944 B not deallocated

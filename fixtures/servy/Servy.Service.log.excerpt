@@ -1,0 +1,46 @@
+# Excerpt: C:\ProgramData\Servy\logs\services\Servy-TSS-Combat\Servy.Service.log (timestamps UTC)
+[2026-12-03 23:48:32.636Z] [INFO] | - failureProgramStartupDirectory:
+[2026-12-03 23:48:32.636Z] [INFO] | 
+[2026-12-03 23:48:32.636Z] [INFO] | --------Advanced---------------
+[2026-12-03 23:48:32.636Z] [INFO] | - allowOverriddenRuntimeVars: False
+[2026-12-03 23:48:32.636Z] [INFO] | 
+[2026-12-03 23:48:32.636Z] [INFO] | --------Pre-Launch-------------
+[2026-12-03 23:48:32.636Z] [INFO] | - preLaunchExecutablePath:
+[2026-12-03 23:48:32.636Z] [INFO] | - preLaunchStartupDirectory:
+[2026-12-03 23:48:32.636Z] [INFO] | - preLaunchStdoutPath:
+[2026-12-03 23:48:32.636Z] [INFO] | - preLaunchStderrPath:
+[2026-12-03 23:48:32.636Z] [INFO] | - preLaunchTimeout: 30
+[2026-12-03 23:48:32.637Z] [INFO] | - preLaunchRetryAttempts: 0
+[2026-12-03 23:48:32.637Z] [INFO] | - preLaunchIgnoreFailure: False
+[2026-12-03 23:48:32.637Z] [INFO] | 
+[2026-12-03 23:48:32.637Z] [INFO] | --------Post-Launch------------
+[2026-12-03 23:48:32.637Z] [INFO] | - postLaunchExecutablePath:
+[2026-12-03 23:48:32.637Z] [INFO] | - postLaunchStartupDirectory:
+[2026-12-03 23:48:32.637Z] [INFO] | 
+[2026-12-03 23:48:32.637Z] [INFO] | --------Pre-Stop---------------
+[2026-12-03 23:48:32.637Z] [INFO] | - preStopExecutablePath: C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe
+[2026-12-03 23:48:32.637Z] [INFO] | - preStopStartupDirectory: C:\Program Files\Servy-Hooks
+[2026-12-03 23:48:32.637Z] [INFO] | - preStopTimeout: 75
+[2026-12-03 23:48:32.637Z] [INFO] | - preStopLogAsError: False
+[2026-12-03 23:48:32.637Z] [INFO] | 
+[2026-12-03 23:48:32.637Z] [INFO] | --------Post-Stop--------------
+[2026-12-03 23:48:32.637Z] [INFO] | - postStopExecutablePath:
+[2026-12-03 23:48:32.637Z] [INFO] | - postStopStartupDirectory:
+[2026-12-03 23:48:32.637Z] [INFO] | 
+[2026-12-03 23:48:32.644Z] [INFO] | [Servy-TSS-Combat] Service handle obtained natively: 0x185E19E29A0
+[2026-12-03 23:48:32.667Z] [INFO] | [Servy-TSS-Combat] No pre-launch executable configured. Skipping.
+[2026-12-03 23:48:32.749Z] [INFO] | [Servy-TSS-Combat] Started child process with PID: 15968
+[2026-12-03 23:48:32.762Z] [INFO] | [Servy-TSS-Combat] Set process priority to Normal.
+[2026-12-03 23:48:32.766Z] [INFO] | [Servy-TSS-Combat] Health monitoring started.
+[2026-12-03 23:48:33.269Z] [INFO] | [Servy-TSS-Combat] Service signaled RUNNING to SCM with PRESHUTDOWN support natively enabled.
+[2026-12-04 00:46:15.186Z] [INFO] | [Servy-TSS-Combat] Health check timer disabled during teardown
+[2026-12-04 00:46:15.187Z] [INFO] | [Servy-TSS-Combat] Executing teardown for reason: Stop
+[2026-12-04 00:46:15.192Z] [INFO] | [Servy-TSS-Combat] Starting pre-stop process...
+[2026-12-04 00:46:19.715Z] [INFO] | [Servy-TSS-Combat] Pre-stop process completed successfully.
+[2026-12-04 00:46:19.728Z] [INFO] | [Servy-TSS-Combat] Starting stop sequence for (PID 15968) (Timeout: 15000ms)
+[2026-12-04 00:46:19.740Z] [INFO] | [Servy-TSS-Combat] Pre-stop scan found no active descendants for PID 15968.
+[2026-12-04 00:46:19.741Z] [INFO] | [Servy-TSS-Combat] Signaling main wrapper process (broadcasts to console group)...
+[2026-12-04 00:46:19.742Z] [INFO] | [Servy-TSS-Combat] Initiating descendant cleanup for PID 15968...
+[2026-12-04 00:46:19.745Z] [INFO] | [Servy-TSS-Combat] Scanning for top-level descendants of PID 15968...
+[2026-12-04 00:46:19.749Z] [INFO] | [Servy-TSS-Combat] No active descendants found for PID 15968.
+[2026-12-04 00:46:19.752Z] [INFO] | [Servy-TSS-Combat] Child process '(PID 15968)' had already exited before the stop sequence ran.
