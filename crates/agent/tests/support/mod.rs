@@ -1,0 +1,253 @@
+//! A WSS server standing in for tss-page, and helpers to run the agent against it.
+#![allow(dead_code, reason = "each test binary uses a different part")]
+#![allow(
+    clippy::unwrap_used,
+    reason = "test support: a failure should fail the test"
+)]
+
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use agent::backoff::Timings;
+use agent::dispatch::Handler;
+use agent::key::AgentKey;
+use agent::session::{self, SessionSettings};
+use agent_protocol::{
+    Frame, Nonce, ProtocolVersion, Push, RefuseReason, decode, encode, signature_payload,
+};
+use ed25519_dalek::VerifyingKey;
+use futures_util::{SinkExt as _, StreamExt as _};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::broadcast;
+use tokio::task::JoinHandle;
+use tokio_native_tls::TlsStream;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use url::Url;
+
+/// Short timings so the tests run in milliseconds.
+pub const TIMINGS: Timings = Timings {
+    backoff_base: Duration::from_millis(20),
+    backoff_max: Duration::from_millis(200),
+    stable_after: Duration::from_millis(300),
+    refused_retry: Duration::from_millis(1000),
+    handshake_timeout: Duration::from_millis(300),
+    ping_every: Duration::from_millis(50),
+    silence_limit: Duration::from_millis(200),
+};
+
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/tls")
+        .join(name)
+}
+
+fn read(name: &str) -> Vec<u8> {
+    std::fs::read(fixture(name)).unwrap()
+}
+
+/// One accepted WebSocket connection, as the test server sees it.
+pub struct ServerConn {
+    ws: WebSocketStream<TlsStream<TcpStream>>,
+}
+
+impl ServerConn {
+    /// The next frame, skipping control messages; `None` when the agent closed.
+    pub async fn recv(&mut self) -> Option<Frame> {
+        loop {
+            match self.ws.next().await? {
+                Ok(Message::Text(t)) => return Some(decode(t.as_str()).unwrap()),
+                Ok(Message::Close(_)) | Err(_) => return None,
+                Ok(_) => {}
+            }
+        }
+    }
+
+    pub async fn send(&mut self, frame: &Frame) {
+        self.send_text(&encode(frame)).await;
+    }
+
+    pub async fn send_text(&mut self, text: &str) {
+        let _ = self.ws.send(Message::text(text)).await;
+    }
+
+    /// Reads `Hello`, challenges with `version`, checks the signature against `expected`
+    /// and answers `Welcome` (true) or `Refused{BadSignature}` (false). False as well when
+    /// the agent never signs.
+    pub async fn authenticate(
+        &mut self,
+        expected: &VerifyingKey,
+        version: ProtocolVersion,
+    ) -> bool {
+        let Some(Frame::Hello { .. }) = self.recv().await else {
+            return false;
+        };
+        let nonce = Nonce::new([42; 32]);
+        self.send(&Frame::Challenge { version, nonce }).await;
+        let Some(Frame::ChallengeResponse { signature }) = self.recv().await else {
+            return false;
+        };
+        let sig = ed25519_dalek::Signature::from_bytes(signature.bytes());
+        if expected
+            .verify_strict(&signature_payload(&nonce, "localhost"), &sig)
+            .is_ok()
+        {
+            self.send(&Frame::Welcome).await;
+            true
+        } else {
+            self.send(&Frame::Refused {
+                reason: RefuseReason::BadSignature,
+            })
+            .await;
+            false
+        }
+    }
+
+    /// Keeps reading (so pings are answered) until the agent goes away.
+    pub async fn drain(mut self) {
+        while self.recv().await.is_some() {}
+    }
+}
+
+/// What the server saw.
+#[derive(Default)]
+pub struct Seen {
+    /// When each WebSocket connection was accepted.
+    pub connections: Vec<Instant>,
+    /// TLS handshakes that failed.
+    pub tls_failures: usize,
+}
+
+pub struct TestServer {
+    pub seen: Arc<Mutex<Seen>>,
+    pub port: u16,
+    task: JoinHandle<()>,
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl TestServer {
+    /// Starts the server; `script` runs once per accepted connection (with its index).
+    pub async fn start<F, Fut>(script: F) -> Self
+    where
+        F: Fn(ServerConn, usize) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let v4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = v4.local_addr().unwrap().port();
+        // `localhost` resolves to `::1` first on Windows; a refused IPv6 connect there takes
+        // longer than the tests' handshake timeout. Listen on both where IPv6 exists.
+        let v6 = TcpListener::bind(("::1", port)).await.ok();
+        let identity =
+            native_tls::Identity::from_pkcs8(&read("localhost.crt"), &read("localhost.key"))
+                .unwrap();
+        let acceptor =
+            tokio_native_tls::TlsAcceptor::from(native_tls::TlsAcceptor::new(identity).unwrap());
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let script = Arc::new(script);
+        let task = tokio::spawn({
+            let seen = Arc::clone(&seen);
+            async move {
+                loop {
+                    let accepted = match &v6 {
+                        Some(v6) => tokio::select! {
+                            a = v4.accept() => a,
+                            a = v6.accept() => a,
+                        },
+                        None => v4.accept().await,
+                    };
+                    let Ok((tcp, _)) = accepted else {
+                        return;
+                    };
+                    let acceptor = acceptor.clone();
+                    let seen = Arc::clone(&seen);
+                    let script = Arc::clone(&script);
+                    tokio::spawn(async move {
+                        let Ok(tls) = acceptor.accept(tcp).await else {
+                            seen.lock().unwrap().tls_failures += 1;
+                            return;
+                        };
+                        let Ok(ws) = tokio_tungstenite::accept_async(tls).await else {
+                            return;
+                        };
+                        let index = {
+                            let mut seen = seen.lock().unwrap();
+                            seen.connections.push(Instant::now());
+                            seen.connections.len() - 1
+                        };
+                        script(ServerConn { ws }, index).await;
+                    });
+                }
+            }
+        });
+        Self { seen, port, task }
+    }
+
+    pub fn url(&self) -> Url {
+        Url::parse(&format!("wss://localhost:{}/agent/ws", self.port)).unwrap()
+    }
+
+    pub fn connections(&self) -> Vec<Instant> {
+        self.seen.lock().unwrap().connections.clone()
+    }
+
+    pub fn tls_failures(&self) -> usize {
+        self.seen.lock().unwrap().tls_failures
+    }
+}
+
+/// A TLS connector that trusts only the test CA.
+pub fn test_tls() -> native_tls::TlsConnector {
+    native_tls::TlsConnector::builder()
+        .add_root_certificate(native_tls::Certificate::from_pem(&read("ca.crt")).unwrap())
+        .build()
+        .unwrap()
+}
+
+/// A running agent; aborted on drop.
+pub struct RunningAgent {
+    pub pushes: broadcast::Sender<Push>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for RunningAgent {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+pub fn start_agent<H: Handler>(url: Url, key: AgentKey, handler: H) -> RunningAgent {
+    let (pushes, _) = broadcast::channel(16);
+    let settings = SessionSettings {
+        url,
+        site_host: "localhost".to_owned(),
+        tls: test_tls(),
+        timings: TIMINGS,
+        build: "test".to_owned(),
+    };
+    let task = tokio::spawn({
+        let pushes = pushes.clone();
+        async move {
+            let _ = session::run(settings, key, Arc::new(handler), pushes).await;
+        }
+    });
+    RunningAgent { pushes, task }
+}
+
+/// Polls `check` every 10 ms until it is true or `limit` passes.
+pub async fn eventually(limit: Duration, mut check: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + limit;
+    while Instant::now() < end {
+        if check() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    check()
+}

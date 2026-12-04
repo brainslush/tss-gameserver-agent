@@ -7,5 +7,7 @@ extend-exclude = [
 ]
 
 [default.extend-words]
+# SDDL alias for BUILTIN\Administrators.
+BA = "BA"
 # The deliberate typo used to test that unknown config keys are rejected (#3).
 inculde = "inculde"
