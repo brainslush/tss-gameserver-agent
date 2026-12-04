@@ -37,6 +37,10 @@ run = "typos"
 description = "Check for unused dependencies"
 run = "cargo machete"
 
+[tasks."check:arch"]
+description = "Check the dependency rules and that only the FFI module lifts unsafe_code"
+run = "cargo run -q --locked -p xtask -- arch-check"
+
 [tasks.check]
 description = "Run all checks"
 depends = ["check:*"]
