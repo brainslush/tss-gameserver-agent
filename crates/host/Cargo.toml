@@ -1,0 +1,18 @@
+[package]
+name = "agent-host"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+version.workspace = true
+
+# The workspace lints, except `unsafe_code`: `deny` instead of `forbid`, so that
+# `src/windows/ffi.rs` (and only that file, see `xtask arch-check`) can allow it.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+
+[dependencies]

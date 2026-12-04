@@ -1,0 +1,49 @@
+[tools]
+rust = { version = "1.100.0", mr_boxington = true, targets = "x86_64-pc-windows-msvc", components = "rustfmt,clippy", profile = "minimal" }
+mr-boxington = "1.30.0"
+hk = "2.12.0"
+pkl = "0.33.0"
+typos = "1.52.2"
+cargo-deny = "0.20.2"
+"github:nextest-rs/nextest" = "cargo-nextest-0.9.152"
+"github:Canop/bacon" = "3.26.0"
+"github:bnjbvr/cargo-machete" = "0.9.2"
+
+[tasks."check:fmt"]
+description = "Check formatting"
+run = "cargo fmt --all --check"
+
+[tasks."check:clippy"]
+description = "Lint with clippy, warnings are errors"
+run = "cargo clippy --workspace --all-targets --locked -- -D warnings"
+
+[tasks."check:clippy-windows"]
+description = "Lint the Windows build (cfg(windows) code) with clippy, warnings are errors"
+run = "cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings"
+
+[tasks."check:test"]
+description = "Run the tests with nextest"
+run = "cargo nextest run --workspace --locked --no-tests=pass --profile ci"
+
+[tasks."check:deny"]
+description = "Check dependencies for licences, advisories, bans and sources"
+run = "cargo deny check"
+
+[tasks."check:typos"]
+description = "Check spelling"
+run = "typos"
+
+[tasks."check:machete"]
+description = "Check for unused dependencies"
+run = "cargo machete"
+
+[tasks.check]
+description = "Run all checks"
+depends = ["check:*"]
+
+[tasks.fmt]
+description = "Format the workspace"
+run = "cargo fmt --all"
+
+[hooks]
+postinstall = "hk install"

@@ -1,0 +1,5 @@
+# One retry keeps a slow-machine flake from failing the gate; nextest still reports it as FLAKY.
+[profile.ci]
+retries = 1
+failure-output = "immediate-final"
+final-status-level = "flaky"

@@ -1,0 +1,2 @@
+# Fixtures are real host output (CRLF, BOMs): keep their bytes exactly.
+fixtures/** -text

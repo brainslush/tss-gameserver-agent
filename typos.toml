@@ -1,0 +1,7 @@
+[files]
+extend-exclude = [
+    "Cargo.lock",
+    # Real host output from a German-locale Windows server, and the handoff that quotes it.
+    "fixtures/",
+    "docs/handoff.md",
+]

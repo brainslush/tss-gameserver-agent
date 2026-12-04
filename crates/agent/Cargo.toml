@@ -1,0 +1,15 @@
+[package]
+name = "agent"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "tss-gameserver-agent"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]

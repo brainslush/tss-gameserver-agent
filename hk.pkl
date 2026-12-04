@@ -1,0 +1,20 @@
+amends "package://github.com/jdx/hk/releases/download/v2.12.0/hk@2.12.0#/Config.pkl"
+import "package://github.com/jdx/hk/releases/download/v2.12.0/hk@2.12.0#/Builtins.pkl"
+
+local linters = new Mapping<String, Step> {
+    ["cargo_fmt"] = Builtins.cargo_fmt
+    ["cargo_clippy"] = (Builtins.cargo_clippy) {
+        // Through mise: in the git hook PATH, ~/.cargo/bin/cargo comes before mise's cargo,
+        // and plain cargo bypasses the mbx build cache.
+        check = "mise exec -- cargo clippy --workspace --all-targets --locked -- -D warnings"
+    }
+}
+
+hooks {
+    ["pre-commit"] {
+        steps = linters
+    }
+    ["check"] {
+        steps = linters
+    }
+}
