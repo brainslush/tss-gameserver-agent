@@ -1,0 +1,296 @@
+//! Wire-level tests: round trips, forward compatibility, size limit and the pinned wire shape.
+#![expect(
+    clippy::unwrap_used,
+    reason = "strategy helpers build values that are valid by construction"
+)]
+
+use agent_protocol::*;
+use proptest::prelude::*;
+
+fn text() -> impl Strategy<Value = String> {
+    "[a-zA-Z0-9 _.-]{1,40}"
+}
+fn service() -> impl Strategy<Value = ServiceId> {
+    text().prop_map(|s| ServiceId::try_from(s).unwrap())
+}
+fn instance() -> impl Strategy<Value = InstanceId> {
+    text().prop_map(|s| InstanceId::try_from(s).unwrap())
+}
+fn file() -> impl Strategy<Value = FileId> {
+    "[a-z0-9_-]{1,40}\\.rpt".prop_map(|s| FileId::try_from(s).unwrap())
+}
+fn time() -> impl Strategy<Value = UnixMillis> {
+    any::<i64>().prop_map(UnixMillis::new)
+}
+fn actor() -> impl Strategy<Value = Actor> {
+    (text(), text()).prop_map(|(a, d)| Actor {
+        account_id: AccountId::try_from(a).unwrap(),
+        display_name: DisplayName::try_from(d).unwrap(),
+    })
+}
+fn log_ref() -> impl Strategy<Value = LogRef> {
+    (
+        service(),
+        prop_oneof![Just(LogKind::Rpt), Just(LogKind::Console)],
+        file(),
+    )
+        .prop_map(|(service, kind, file)| LogRef {
+            service,
+            kind,
+            file,
+        })
+}
+fn severity() -> impl Strategy<Value = Severity> {
+    prop_oneof![
+        Just(Severity::Error),
+        Just(Severity::Warning),
+        Just(Severity::Info),
+        Just(Severity::Noise)
+    ]
+}
+fn filter() -> impl Strategy<Value = Filter> {
+    (
+        prop::collection::vec(severity(), 0..3),
+        prop::collection::vec(any::<u32>().prop_map(GroupId::new), 0..3),
+        prop::option::of(time()),
+        prop::option::of(time()),
+    )
+        .prop_map(|(severities, groups, from, to)| Filter {
+            severities,
+            groups,
+            from,
+            to,
+        })
+}
+fn page() -> impl Strategy<Value = Page> {
+    (prop::option::of(any::<u64>()), 1u32..=500).prop_map(|(cursor, limit)| Page {
+        cursor,
+        limit: PageLimit::try_from(limit).unwrap(),
+    })
+}
+fn action() -> impl Strategy<Value = Action> {
+    prop_oneof![
+        Just(Action::Start),
+        Just(Action::Stop),
+        Just(Action::Restart)
+    ]
+}
+fn request() -> impl Strategy<Value = Request> {
+    prop_oneof![
+        Just(Request::Snapshot),
+        (service(), action()).prop_map(|(service, action)| Request::Control { service, action }),
+        instance().prop_map(|instance| Request::RestartInstance { instance }),
+        service().prop_map(|service| Request::ListLogs { service }),
+        (log_ref(), filter()).prop_map(|(log, filter)| Request::Problems { log, filter }),
+        (log_ref(), filter(), page()).prop_map(|(log, filter, page)| Request::Timeline {
+            log,
+            filter,
+            page
+        }),
+        (log_ref(), text(), any::<bool>(), filter(), page()).prop_map(
+            |(log, pattern, regex, filter, page)| Request::Search {
+                log,
+                query: SearchQuery { pattern, regex },
+                filter,
+                page
+            }
+        ),
+        (log_ref(), any::<u64>(), any::<u32>()).prop_map(|(log, offset, len)| Request::Raw {
+            log,
+            offset,
+            len
+        }),
+        log_ref().prop_map(|log| Request::Tail { log }),
+    ]
+}
+fn entry() -> impl Strategy<Value = Entry> {
+    (
+        any::<u64>(),
+        prop::option::of(time()),
+        any::<u32>(),
+        severity(),
+        text(),
+    )
+        .prop_map(|(index, at, group, severity, text)| Entry {
+            index,
+            at,
+            group: GroupId::new(group),
+            severity,
+            text,
+        })
+}
+fn status() -> impl Strategy<Value = ServiceStatus> {
+    (
+        service(),
+        instance(),
+        prop_oneof![
+            Just(RunState::Server(ServiceState::InBrowser)),
+            Just(RunState::Hc(HcState::GhostSuspected))
+        ],
+        time(),
+        prop::option::of(any::<u32>()),
+    )
+        .prop_map(
+            |(service, instance, state, since, game_pid)| ServiceStatus {
+                service,
+                instance,
+                role: match state {
+                    RunState::Server(_) => ServiceRole::Server,
+                    RunState::Hc(_) => ServiceRole::HeadlessClient,
+                },
+                state,
+                since,
+                game_pid,
+            },
+        )
+}
+fn response() -> impl Strategy<Value = Response> {
+    prop_oneof![
+        Just(Response::ControlAccepted),
+        any::<u16>().prop_map(|port| Response::ControlRejected {
+            error: ControlError::PortInUse { port }
+        }),
+        prop::collection::vec(entry(), 0..4).prop_map(|entries| Response::Expanded {
+            entries,
+            next: None
+        }),
+        (any::<u32>(), text(), any::<u64>()).prop_map(|(id, template, count)| {
+            Response::Problems {
+                groups: vec![PatternGroup {
+                    id: GroupId::new(id),
+                    template,
+                    severity: Severity::Error,
+                    count,
+                    first: None,
+                    last: None,
+                    buckets: vec![1, 2, 3],
+                    samples: vec![],
+                }],
+            }
+        }),
+        Just(Response::LogError {
+            error: LogError::FileGone
+        }),
+        Just(Response::Unsupported),
+    ]
+}
+fn frame() -> impl Strategy<Value = Frame> {
+    prop_oneof![
+        any::<[u8; 32]>().prop_map(|n| Frame::Challenge {
+            version: ProtocolVersion::CURRENT,
+            nonce: Nonce::new(n)
+        }),
+        prop::collection::vec(any::<u8>(), 64).prop_map(|s| Frame::ChallengeResponse {
+            signature: Signature::new(s.try_into().unwrap())
+        }),
+        (any::<u64>(), actor(), request()).prop_map(|(id, actor, body)| Frame::Request {
+            id: RequestId::new(id),
+            actor,
+            body
+        }),
+        (any::<u64>(), response()).prop_map(|(id, body)| Frame::Response {
+            id: RequestId::new(id),
+            body
+        }),
+        status().prop_map(|status| Frame::Push {
+            body: Push::StateChanged { status }
+        }),
+        (any::<u64>(), prop::collection::vec(entry(), 0..4)).prop_map(|(s, entries)| {
+            Frame::Push {
+                body: Push::Tail {
+                    subscription: SubscriptionId::new(s),
+                    entries,
+                },
+            }
+        }),
+    ]
+}
+
+proptest! {
+    #[test]
+    fn every_frame_round_trips(f in frame()) {
+        prop_assert_eq!(decode(&encode(&f)).unwrap(), f);
+    }
+}
+
+#[test]
+fn request_wire_shape_is_pinned() {
+    let f = Frame::Request {
+        id: RequestId::new(7),
+        actor: Actor {
+            account_id: AccountId::try_from("u1").unwrap(),
+            display_name: DisplayName::try_from("Hapo").unwrap(),
+        },
+        body: Request::Control {
+            service: ServiceId::try_from("TSS-HC1").unwrap(),
+            action: Action::Start,
+        },
+    };
+    assert_eq!(
+        encode(&f),
+        r#"{"type":"request","id":7,"actor":{"account_id":"u1","display_name":"Hapo"},"body":{"kind":"control","service":"TSS-HC1","action":"start"}}"#
+    );
+}
+
+#[test]
+fn unknown_request_kind_parses_as_unknown() {
+    let text = r#"{"type":"request","id":1,"actor":{"account_id":"u","display_name":"d"},"body":{"kind":"kick_player","player":"x"}}"#;
+    let Frame::Request { body, .. } = decode(text).unwrap() else {
+        panic!("not a request");
+    };
+    assert_eq!(body, Request::Unknown);
+}
+
+#[test]
+fn unknown_push_and_enum_values_parse_as_unknown() {
+    let push = decode(r#"{"type":"push","body":{"kind":"metrics","cpu":3}}"#).unwrap();
+    assert_eq!(
+        push,
+        Frame::Push {
+            body: Push::Unknown
+        }
+    );
+
+    let state: ServiceState = serde_json::from_str(r#""hibernating""#).unwrap();
+    assert_eq!(state, ServiceState::Unknown);
+    let error: ControlError = serde_json::from_str(r#"{"reason":"maintenance"}"#).unwrap();
+    assert_eq!(error, ControlError::Unknown);
+}
+
+#[test]
+fn extra_fields_are_ignored() {
+    let text = r#"{"type":"request","id":2,"new_top":1,"actor":{"account_id":"u","display_name":"d","roles":["x"]},"body":{"kind":"list_logs","service":"TSS-HC1","since":5}}"#;
+    let Frame::Request { body, .. } = decode(text).unwrap() else {
+        panic!("not a request");
+    };
+    assert_eq!(
+        body,
+        Request::ListLogs {
+            service: ServiceId::try_from("TSS-HC1").unwrap()
+        }
+    );
+}
+
+#[test]
+fn oversized_frame_is_refused_before_parsing() {
+    let text = "x".repeat(MAX_FRAME_BYTES + 1);
+    assert_eq!(
+        decode(&text),
+        Err(DecodeError::TooLarge {
+            len: MAX_FRAME_BYTES + 1
+        })
+    );
+}
+
+#[test]
+fn invalid_ids_inside_frames_fail() {
+    let text = r#"{"type":"request","id":3,"actor":{"account_id":"u","display_name":"d"},"body":{"kind":"tail","log":{"service":"TSS-HC1","kind":"rpt","file":"..\\server.cfg"}}}"#;
+    assert!(matches!(decode(text), Err(DecodeError::Invalid(_))));
+}
+
+#[test]
+fn page_limit_outside_range_fails() {
+    assert!(serde_json::from_str::<Page>(r#"{"limit":0}"#).is_err());
+    assert!(serde_json::from_str::<Page>(r#"{"limit":501}"#).is_err());
+    assert!(serde_json::from_str::<Page>(r#"{"limit":500}"#).is_ok());
+}

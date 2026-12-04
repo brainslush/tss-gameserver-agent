@@ -1,0 +1,195 @@
+//! The frames on the wire: handshake, requests, responses and pushes.
+
+use serde::{Deserialize, Serialize};
+
+use crate::control::{Action, ControlError};
+use crate::logs::{
+    Entry, Filter, LogError, LogFileInfo, LogRef, Page, PatternGroup, SearchPage, SearchQuery,
+    TimelinePage,
+};
+use crate::state::{DriftWarning, ServiceStatus, Snapshot};
+use crate::{
+    AccountId, DisplayName, InstanceId, Nonce, ProtocolVersion, RequestId, ServiceId, Signature,
+    SubscriptionId,
+};
+
+/// Who asked for a request, for the agent's audit log. The agent trusts tss-page for this.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Actor {
+    pub account_id: AccountId,
+    pub display_name: DisplayName,
+}
+
+/// Why tss-page refused or closed the connection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum RefuseReason {
+    VersionMismatch {
+        server: ProtocolVersion,
+    },
+    BadSignature,
+    /// A newer authenticated agent connection took over.
+    Replaced,
+    #[serde(other)]
+    Unknown,
+}
+
+/// One message on the WebSocket.
+///
+/// Handshake: agent `Hello` → page `Challenge` → agent `ChallengeResponse` → page `Welcome`
+/// or `Refused`. Then the page sends `Request`s, the agent answers each with a `Response`
+/// carrying the same id, and sends `Push`es on its own.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Frame {
+    Hello {
+        version: ProtocolVersion,
+        agent_build: String,
+    },
+    Challenge {
+        version: ProtocolVersion,
+        nonce: Nonce,
+    },
+    ChallengeResponse {
+        signature: Signature,
+    },
+    Welcome,
+    Refused {
+        reason: RefuseReason,
+    },
+    Request {
+        id: RequestId,
+        actor: Actor,
+        body: Request,
+    },
+    Response {
+        id: RequestId,
+        body: Response,
+    },
+    Push {
+        body: Push,
+    },
+}
+
+/// What tss-page asks the agent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Request {
+    Snapshot,
+    Control {
+        service: ServiceId,
+        action: Action,
+    },
+    /// Stop the headless clients and the server, start the server, then the headless clients.
+    RestartInstance {
+        instance: InstanceId,
+    },
+    ListLogs {
+        service: ServiceId,
+    },
+    Problems {
+        log: LogRef,
+        #[serde(default)]
+        filter: Filter,
+    },
+    Timeline {
+        log: LogRef,
+        #[serde(default)]
+        filter: Filter,
+        page: Page,
+    },
+    /// The entries behind a folded timeline row.
+    Expand {
+        log: LogRef,
+        first_index: u64,
+        page: Page,
+    },
+    Search {
+        log: LogRef,
+        query: SearchQuery,
+        #[serde(default)]
+        filter: Filter,
+        page: Page,
+    },
+    /// Redacted raw text, for download.
+    Raw {
+        log: LogRef,
+        offset: u64,
+        len: u32,
+    },
+    Tail {
+        log: LogRef,
+    },
+    Untail {
+        subscription: SubscriptionId,
+    },
+    /// A request kind from a newer minor version; answer [`Response::Unsupported`].
+    #[serde(other)]
+    Unknown,
+}
+
+/// The agent's answer to one request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Response {
+    Snapshot {
+        snapshot: Snapshot,
+    },
+    /// The action was accepted; its progress arrives as state pushes.
+    ControlAccepted,
+    ControlRejected {
+        error: ControlError,
+    },
+    Logs {
+        files: Vec<LogFileInfo>,
+    },
+    Problems {
+        groups: Vec<PatternGroup>,
+    },
+    Timeline {
+        page: TimelinePage,
+    },
+    Expanded {
+        entries: Vec<Entry>,
+        next: Option<u64>,
+    },
+    SearchHits {
+        page: SearchPage,
+    },
+    Raw {
+        text: String,
+        eof: bool,
+    },
+    Tailing {
+        subscription: SubscriptionId,
+    },
+    Untailed,
+    LogError {
+        error: LogError,
+    },
+    /// The agent doesn't know this request kind; update the agent.
+    Unsupported,
+    Internal {
+        message: String,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+/// What the agent sends on its own.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Push {
+    StateChanged {
+        status: ServiceStatus,
+    },
+    Drift {
+        warnings: Vec<DriftWarning>,
+    },
+    Tail {
+        subscription: SubscriptionId,
+        entries: Vec<Entry>,
+    },
+    #[serde(other)]
+    Unknown,
+}

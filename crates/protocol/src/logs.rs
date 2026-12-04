@@ -1,0 +1,233 @@
+//! Log listing, pattern groups, timeline, search and tail.
+
+use serde::{Deserialize, Serialize};
+
+use crate::{FileId, GroupId, ServiceId, UnixMillis};
+
+/// Which log of a service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogKind {
+    /// The Arma `.rpt` file.
+    Rpt,
+    /// The server console log (`logfile=` in `server.cfg`).
+    Console,
+}
+
+/// Addresses one log file. The agent resolves it; it is never a path.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct LogRef {
+    pub service: ServiceId,
+    pub kind: LogKind,
+    pub file: FileId,
+}
+
+/// One file in a log listing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogFileInfo {
+    pub file: FileId,
+    pub kind: LogKind,
+    pub size: u64,
+    pub modified: UnixMillis,
+    /// The file the running game process writes.
+    pub current: bool,
+}
+
+/// How bad an entry or a group is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Error,
+    Warning,
+    Info,
+    /// Known noise, such as mod loading or network diagnostics.
+    Noise,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Narrows a query. Empty lists and missing bounds mean "all".
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Filter {
+    pub severities: Vec<Severity>,
+    pub groups: Vec<GroupId>,
+    pub from: Option<UnixMillis>,
+    pub to: Option<UnixMillis>,
+}
+
+/// Why a page size is out of range.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageLimitError(pub u32);
+
+impl std::fmt::Display for PageLimitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "page limit {} is not within 1..={}",
+            self.0,
+            Page::MAX_LIMIT
+        )
+    }
+}
+
+impl std::error::Error for PageLimitError {}
+
+/// A page size of `1..=500`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u32", into = "u32")]
+pub struct PageLimit(u32);
+
+impl PageLimit {
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+impl TryFrom<u32> for PageLimit {
+    type Error = PageLimitError;
+    fn try_from(n: u32) -> Result<Self, PageLimitError> {
+        if (1..=Page::MAX_LIMIT).contains(&n) {
+            Ok(Self(n))
+        } else {
+            Err(PageLimitError(n))
+        }
+    }
+}
+
+impl From<PageLimit> for u32 {
+    fn from(limit: PageLimit) -> u32 {
+        limit.0
+    }
+}
+
+/// Where a page starts (an opaque cursor from the previous page) and how long it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Page {
+    #[serde(default)]
+    pub cursor: Option<u64>,
+    pub limit: PageLimit,
+}
+
+impl Page {
+    /// The largest page.
+    pub const MAX_LIMIT: u32 = 500;
+}
+
+/// A text search over the raw file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchQuery {
+    pub pattern: String,
+    /// `pattern` is a regex; otherwise a literal.
+    #[serde(default)]
+    pub regex: bool,
+}
+
+/// One log entry: a timestamped line with its continuation lines, or a whole script-error block.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    /// Position in the file's entry sequence.
+    pub index: u64,
+    #[serde(default)]
+    pub at: Option<UnixMillis>,
+    pub group: GroupId,
+    pub severity: Severity,
+    pub text: String,
+}
+
+/// Entries that share one pattern.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatternGroup {
+    pub id: GroupId,
+    /// The template with placeholders, e.g. `Slow network for player name=<*>`.
+    pub template: String,
+    pub severity: Severity,
+    /// Exact.
+    pub count: u64,
+    #[serde(default)]
+    pub first: Option<UnixMillis>,
+    #[serde(default)]
+    pub last: Option<UnixMillis>,
+    /// Counts per time bucket, oldest first, for the sparkline.
+    #[serde(default)]
+    pub buckets: Vec<u32>,
+    #[serde(default)]
+    pub samples: Vec<String>,
+}
+
+/// A marker in the timeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Milestone {
+    ServerStart,
+    Listening,
+    InBrowser,
+    MissionLoaded,
+    CleanShutdown,
+    #[serde(other)]
+    Unknown,
+}
+
+/// One row of the timeline view.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "row", rename_all = "snake_case")]
+pub enum TimelineRow {
+    Entry {
+        entry: Entry,
+    },
+    /// A run of consecutive entries of one group.
+    Folded {
+        group: GroupId,
+        count: u64,
+        first_index: u64,
+        last_index: u64,
+        #[serde(default)]
+        first: Option<UnixMillis>,
+        #[serde(default)]
+        last: Option<UnixMillis>,
+    },
+    Milestone {
+        milestone: Milestone,
+        index: u64,
+        #[serde(default)]
+        at: Option<UnixMillis>,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+/// A page of the timeline.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelinePage {
+    pub rows: Vec<TimelineRow>,
+    #[serde(default)]
+    pub next: Option<u64>,
+}
+
+/// A page of search hits.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchPage {
+    pub hits: Vec<Entry>,
+    #[serde(default)]
+    pub next: Option<u64>,
+    /// The hit or time limit was reached.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// Why a log request failed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum LogError {
+    /// Unknown service, or a file that isn't in the service's listing.
+    NotFound,
+    /// The file was deleted (Arma keeps at most ten).
+    FileGone,
+    BadPattern {
+        message: String,
+    },
+    Timeout,
+    #[serde(other)]
+    Unknown,
+}
