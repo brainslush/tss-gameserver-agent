@@ -52,7 +52,9 @@ pub struct ServiceInfo {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GameProcess {
     pub pid: u32,
-    pub started_at: SystemTime,
+    /// When the process started; `None` when the agent may not read it (a process owned by
+    /// another account, such as `LocalSystem`).
+    pub started_at: Option<SystemTime>,
 }
 
 /// One entry of a directory listing.
@@ -66,7 +68,11 @@ pub struct DirEntry {
 /// A game server's answer to an A2S info query.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct A2sInfo {
+    /// Empty while Arma waits for a mission.
     pub map: String,
+    /// The A2S "game" field: Arma puts `Waiting` there while no mission runs and the mission
+    /// name while one does.
+    pub mission: String,
     pub players: u8,
     pub max_players: u8,
 }

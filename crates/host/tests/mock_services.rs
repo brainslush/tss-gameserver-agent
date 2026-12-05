@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_host::mock::MockHost;
-use agent_host::{Clock, HostBackend, HostError, ManualClock, ScmState, StartMode};
+use agent_host::{A2sInfo, Clock, HostBackend, HostError, ManualClock, ScmState, StartMode};
 use agent_protocol::ServiceId;
 
 fn id(name: &str) -> ServiceId {
@@ -69,7 +69,7 @@ fn start_goes_stopped_starting_running_with_a_game_pid() {
     assert_eq!(status.state, ScmState::Running);
     assert!(status.pid.is_some());
     let game = host.game_process(&hc2).unwrap().unwrap();
-    assert_eq!(game.started_at, t0 + secs(1));
+    assert_eq!(game.started_at, Some(t0 + secs(1)));
     assert_ne!(Some(game.pid), status.pid);
 }
 
@@ -153,6 +153,14 @@ fn a2s_answers_only_once_online() {
     clock.advance(secs(50));
     assert_eq!(host.a2s_info(a2s(2331)).unwrap(), None);
     clock.advance(secs(1));
-    assert_eq!(host.a2s_info(a2s(2331)).unwrap().unwrap().map, "Altis");
+    assert_eq!(
+        host.a2s_info(a2s(2331)).unwrap(),
+        Some(A2sInfo {
+            map: "Altis".into(),
+            mission: "Waiting".into(),
+            players: 0,
+            max_players: 40,
+        })
+    );
     assert_eq!(host.a2s_info(a2s(9999)).unwrap(), None);
 }
