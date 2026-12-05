@@ -18,6 +18,28 @@ pub(super) struct RawAgent {
     pub rate_limits: RawRateLimits,
     /// How often the log follower reads new lines, in milliseconds.
     pub follow_interval_ms: Option<u64>,
+    #[serde(default)]
+    pub patterns: RawPatterns,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RawPatterns {
+    pub similarity: Option<f64>,
+    pub depth: Option<usize>,
+    pub max_children: Option<usize>,
+    pub max_groups: Option<u32>,
+    pub memory_mib: Option<usize>,
+    pub startup_end: Option<Vec<String>>,
+    #[serde(default)]
+    pub noise: Vec<RawNoiseRule>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RawNoiseRule {
+    pub name: String,
+    pub regex: String,
 }
 
 #[derive(Debug, Deserialize)]

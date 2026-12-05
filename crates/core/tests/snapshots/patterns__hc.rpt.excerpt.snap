@@ -1,0 +1,54 @@
+---
+source: crates/core/tests/patterns.rs
+expression: summary
+---
+[
+    (
+        "Startup (mod loading)",
+        Noise,
+        3,
+        3,
+    ),
+    (
+        "sessionID: <*>",
+        Info,
+        2,
+        2,
+    ),
+    (
+        "Warning: looped for animation: <*> differs (looped now <*>)! MoveName: <*>",
+        Warning,
+        2,
+        2,
+    ),
+    (
+        "MovesType CfgMovesMaleSdr load time <*> ms",
+        Info,
+        1,
+        1,
+    ),
+    (
+        "Deinitialized shape [Class: <*>; Shape: <*>",
+        Info,
+        1,
+        1,
+    ),
+    (
+        "<*> ClearNetServer:NOT IMPLEMENTED - briefing!",
+        Info,
+        1,
+        1,
+    ),
+    (
+        "Memory should be free now.",
+        Info,
+        1,
+        1,
+    ),
+    (
+        "<*> B not deallocated",
+        Info,
+        1,
+        1,
+    ),
+]

@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agent_protocol::{InstanceId, ServiceId};
+use regex::Regex;
+
+use crate::patterns::{BadPatternValue, DrainParams, NoiseRule, PatternsConfig};
 
 pub use discovered::{Discovered, DiscoveredService};
 pub use winpath::WinPath;
@@ -96,6 +99,15 @@ pub enum Problem {
     BadRateLimit {
         field: &'static str,
     },
+    /// A `[patterns]` regex that doesn't compile; `key` names it, e.g. `patterns.noise[0].regex`.
+    BadPatternRegex {
+        key: String,
+        message: String,
+    },
+    /// A `[patterns]` number outside its range.
+    BadPatternValue {
+        field: &'static str,
+    },
     Allowlist(AllowlistError),
     /// A service named in `used_in` ("instance" or "discovered") that the allowlist doesn't permit.
     NotPermitted {
@@ -130,6 +142,10 @@ impl fmt::Display for Problem {
             ),
             Self::BadSiteUrl { message } => write!(f, "site_url is invalid: {message}"),
             Self::BadRateLimit { field } => write!(f, "rate_limits.{field} must be at least 1"),
+            Self::BadPatternRegex { key, message } => {
+                write!(f, "{key} is not a valid regex: {message}")
+            }
+            Self::BadPatternValue { field } => write!(f, "patterns.{field} is out of range"),
             Self::Allowlist(e) => e.fmt(f),
             Self::NotPermitted { service, used_in } => write!(
                 f,
@@ -256,6 +272,7 @@ pub struct Config {
     instances: BTreeMap<InstanceId, Instance>,
     rate_limits: RateLimits,
     follow_interval: Duration,
+    patterns: PatternsConfig,
     discovered: Option<Discovered>,
 }
 
@@ -336,6 +353,7 @@ impl Config {
             }
         };
         let rate_limits = parse_rate_limits(&raw.rate_limits, &mut problems);
+        let patterns = parse_patterns(raw.patterns, &mut problems);
         let allowlist = Allowlist::new(
             raw.allowlist.mode,
             &raw.allowlist.include,
@@ -370,6 +388,7 @@ impl Config {
                 instances,
                 rate_limits,
                 follow_interval,
+                patterns,
                 discovered,
             }),
             _ => Err(ConfigError::Invalid(problems)),
@@ -406,6 +425,12 @@ impl Config {
     #[must_use]
     pub fn follow_interval(&self) -> Duration {
         self.follow_interval
+    }
+
+    /// The log pattern engine's settings; defaults when `[patterns]` is absent.
+    #[must_use]
+    pub fn patterns(&self) -> &PatternsConfig {
+        &self.patterns
     }
 
     /// `None` until `agent discover` has run.
@@ -468,6 +493,91 @@ fn parse_rate_limits(raw: &agent::RawRateLimits, problems: &mut Vec<Problem>) ->
         per_service_per_minute: raw.per_service_per_minute,
         global_per_minute: raw.global_per_minute,
     }
+}
+
+fn parse_patterns(raw: agent::RawPatterns, problems: &mut Vec<Problem>) -> PatternsConfig {
+    use crate::patterns::config::{
+        check_depth, check_max_children, check_max_groups, check_memory_bytes, check_similarity,
+    };
+
+    /// `checked`'s value, or `default` with a problem.
+    fn or_default<T>(
+        checked: Result<T, BadPatternValue>,
+        default: T,
+        problems: &mut Vec<Problem>,
+    ) -> T {
+        checked.unwrap_or_else(|e| {
+            problems.push(Problem::BadPatternValue { field: e.field() });
+            default
+        })
+    }
+
+    let defaults = PatternsConfig::default();
+    let d = defaults.drain();
+    let similarity = raw.similarity.unwrap_or(d.similarity());
+    let similarity = or_default(check_similarity(similarity), d.similarity(), problems);
+    let depth = raw.depth.unwrap_or(d.depth());
+    let depth = or_default(check_depth(depth), d.depth(), problems);
+    let max_children = raw.max_children.unwrap_or(d.max_children());
+    let max_children = or_default(check_max_children(max_children), d.max_children(), problems);
+    let max_groups = raw.max_groups.unwrap_or(defaults.max_groups());
+    let max_groups = or_default(
+        check_max_groups(max_groups),
+        defaults.max_groups(),
+        problems,
+    );
+    let memory_bytes = raw.memory_mib.map_or(defaults.memory_bytes(), |mib| {
+        mib.saturating_mul(1024 * 1024)
+    });
+    let memory_bytes = or_default(
+        check_memory_bytes(memory_bytes),
+        defaults.memory_bytes(),
+        problems,
+    );
+
+    let compile = |key: String, text: &str, problems: &mut Vec<Problem>| {
+        Regex::new(text)
+            .map_err(|e| {
+                problems.push(Problem::BadPatternRegex {
+                    key,
+                    message: e.to_string(),
+                });
+            })
+            .ok()
+    };
+    let startup_end = match raw.startup_end {
+        None => defaults.startup_end().to_vec(),
+        Some(list) => list
+            .iter()
+            .enumerate()
+            .filter_map(|(i, text)| compile(format!("patterns.startup_end[{i}]"), text, problems))
+            .collect(),
+    };
+    let noise = raw
+        .noise
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, rule)| {
+            compile(format!("patterns.noise[{i}].regex"), &rule.regex, problems).map(|regex| {
+                NoiseRule {
+                    name: rule.name,
+                    regex,
+                }
+            })
+        })
+        .collect();
+
+    // Every value was checked above or is a default, so this cannot fail; and with a
+    // problem the config is not used.
+    let build = || -> Result<PatternsConfig, BadPatternValue> {
+        Ok(defaults
+            .with_drain(DrainParams::new(similarity, depth, max_children)?)
+            .with_max_groups(max_groups)?
+            .with_memory_bytes(memory_bytes)?
+            .with_startup_end(startup_end)
+            .with_noise(noise))
+    };
+    build().unwrap_or_default()
 }
 
 fn convert_instances(

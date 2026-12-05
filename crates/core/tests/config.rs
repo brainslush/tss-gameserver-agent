@@ -8,6 +8,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use agent_core::config::{DiscoveredService, SitePolicy};
+use agent_core::patterns::PatternsConfig;
 use agent_core::{Config, ConfigError, Problem};
 use agent_protocol::ServiceId;
 
@@ -316,4 +317,79 @@ fn fixture_round_trips() {
     assert_eq!(again.generated_at(), d.generated_at());
     // The agent loads what discover writes.
     Config::parse(FIXTURE_AGENT, Some(&text)).unwrap();
+}
+
+#[test]
+fn patterns_default_when_absent() {
+    let config = Config::parse(AGENT, None).unwrap();
+    let p = config.patterns();
+    assert!((p.drain().similarity() - 0.4).abs() < f64::EPSILON);
+    assert_eq!(p.drain().depth(), 4);
+    assert_eq!(p.drain().max_children(), 100);
+    assert_eq!(p.max_groups(), 10_000);
+    assert_eq!(p.memory_bytes(), 256 * 1024 * 1024);
+    let ends: Vec<&str> = p.startup_end().iter().map(regex::Regex::as_str).collect();
+    assert_eq!(ends, ["^Initializing Steam server", "^sessionID: "]);
+    assert!(p.noise().is_empty());
+    let d = PatternsConfig::default();
+    assert_eq!(d.max_groups(), p.max_groups());
+    assert_eq!(d.memory_bytes(), p.memory_bytes());
+}
+
+#[test]
+fn patterns_section_parses() {
+    let text = format!(
+        "{AGENT}\n[patterns]\nsimilarity = 0.5\ndepth = 5\nmax_children = 50\nmax_groups = 500\n\
+         memory_mib = 64\nstartup_end = ['^Ready']\n\
+         [[patterns.noise]]\nname = 'BattlEye chatter'\nregex = '^BattlEye Server: '\n"
+    );
+    let config = Config::parse(&text, None).unwrap();
+    let p = config.patterns();
+    assert!((p.drain().similarity() - 0.5).abs() < f64::EPSILON);
+    assert_eq!(p.drain().depth(), 5);
+    assert_eq!(p.drain().max_children(), 50);
+    assert_eq!(p.max_groups(), 500);
+    assert_eq!(p.memory_bytes(), 64 * 1024 * 1024);
+    assert_eq!(p.startup_end().len(), 1);
+    assert_eq!(p.startup_end()[0].as_str(), "^Ready");
+    assert_eq!(p.noise().len(), 1);
+    assert_eq!(p.noise()[0].name, "BattlEye chatter");
+    assert!(p.noise()[0].regex.is_match("BattlEye Server: x"));
+}
+
+#[test]
+fn bad_pattern_regex_names_the_key() {
+    let text = format!("{AGENT}\n[[patterns.noise]]\nname = 'x'\nregex = '('\n");
+    assert!(matches!(
+        problems(&text, None).as_slice(),
+        [Problem::BadPatternRegex { key, .. }] if key == "patterns.noise[0].regex"
+    ));
+    let text = format!("{AGENT}\n[patterns]\nstartup_end = ['ok', '(']\n");
+    assert!(matches!(
+        problems(&text, None).as_slice(),
+        [Problem::BadPatternRegex { key, .. }] if key == "patterns.startup_end[1]"
+    ));
+}
+
+#[test]
+fn bad_pattern_value_is_a_problem() {
+    let text = format!("{AGENT}\n[patterns]\nsimilarity = 0.0\ndepth = 2\n");
+    assert_eq!(
+        problems(&text, None),
+        vec![
+            Problem::BadPatternValue {
+                field: "similarity"
+            },
+            Problem::BadPatternValue { field: "depth" },
+        ]
+    );
+}
+
+#[test]
+fn unknown_patterns_key_is_rejected() {
+    let text = format!("{AGENT}\n[patterns]\nfoo = 1\n");
+    assert!(matches!(
+        Config::parse(&text, None),
+        Err(ConfigError::Toml { .. })
+    ));
 }

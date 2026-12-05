@@ -11,6 +11,7 @@ pub mod grouping;
 pub mod inference;
 pub mod logs;
 pub mod parfile;
+pub mod patterns;
 pub mod rpt;
 pub mod server_cfg;
 pub mod state;

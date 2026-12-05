@@ -45,6 +45,10 @@ run = "cargo run -q --locked -p xtask -- arch-check"
 description = "Run all checks"
 depends = ["check:*"]
 
+[tasks.bench]
+description = "Benchmark the pattern engine, best of 3 runs, failing below 50 MB/s (TSS_BENCH_MIN overrides) or on a wrong result"
+run = "cargo bench -p agent-core --bench patterns --locked"
+
 [tasks.fmt]
 description = "Format the workspace"
 run = "cargo fmt --all"

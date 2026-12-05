@@ -1,0 +1,12 @@
+---
+source: crates/core/tests/patterns.rs
+expression: summary
+---
+[
+    (
+        "Networking diagnostics",
+        Noise,
+        12,
+        3,
+    ),
+]

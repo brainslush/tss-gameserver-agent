@@ -32,6 +32,7 @@ jobs:
           isolate-objects-cache: true
           clean-target-before-export: true
       - run: mise run check
+      - run: mise run bench
 
   windows:
     name: build and test on Windows

@@ -154,6 +154,27 @@ pub struct PatternGroup {
     pub buckets: Vec<u32>,
     #[serde(default)]
     pub samples: Vec<String>,
+    /// The most common values of the template's placeholders.
+    #[serde(default)]
+    pub values: Vec<PlaceholderValues>,
+}
+
+/// The most common values seen at one placeholder of a pattern.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaceholderValues {
+    /// 0-based order of the `<*>` among the template's placeholders, left to right; not a token index.
+    pub position: u32,
+    /// The most common values, most frequent first.
+    pub top: Vec<ValueCount>,
+}
+
+/// One value and how often it occurred.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValueCount {
+    pub value: String,
+    /// Exact when `exact`, otherwise an upper bound.
+    pub count: u64,
+    pub exact: bool,
 }
 
 /// A marker in the timeline.

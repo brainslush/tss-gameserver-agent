@@ -23,7 +23,8 @@ pub use ids::{
 };
 pub use logs::{
     Entry, Filter, LogError, LogFileInfo, LogKind, LogRef, Milestone, Page, PageLimit,
-    PageLimitError, PatternGroup, SearchPage, SearchQuery, Severity, TimelinePage, TimelineRow,
+    PageLimitError, PatternGroup, PlaceholderValues, SearchPage, SearchQuery, Severity,
+    TimelinePage, TimelineRow, ValueCount,
 };
 pub use state::{
     A2sInfo, DriftWarning, HcState, InstanceStatus, RunState, ServiceRole, ServiceState,

@@ -1,0 +1,72 @@
+---
+source: crates/core/tests/patterns.rs
+expression: summary
+---
+[
+    (
+        "Startup (mod loading)",
+        Noise,
+        19,
+        5,
+    ),
+    (
+        "Error: Bone headcutscene doesn't exist in skeleton OFP2_ManSkeleton",
+        Error,
+        1,
+        1,
+    ),
+    (
+        "Initializing Steam server - Game Port: <*>, Steam Query Port: <*>",
+        Info,
+        1,
+        1,
+    ),
+    (
+        "Steam AppId from steam_appid.txt: <*>",
+        Info,
+        1,
+        1,
+    ),
+    (
+        "Analytics disabled.",
+        Info,
+        1,
+        1,
+    ),
+    (
+        "Connected to Steam servers",
+        Info,
+        1,
+        1,
+    ),
+    (
+        "Networking diagnostics",
+        Noise,
+        5,
+        3,
+    ),
+    (
+        "Deinitialized shape [Class: <*>; Shape: <*>",
+        Info,
+        1,
+        1,
+    ),
+    (
+        "<*> ClearNetServer:NOT IMPLEMENTED - briefing!",
+        Info,
+        1,
+        1,
+    ),
+    (
+        "Memory should be free now.",
+        Info,
+        1,
+        1,
+    ),
+    (
+        "<*> B not deallocated",
+        Info,
+        1,
+        1,
+    ),
+]

@@ -17,10 +17,10 @@ const BOM: &str = "\u{feff}";
 
 /// One record: its byte range and its content without the line end.
 #[derive(Debug)]
-struct Record {
+struct Record<'a> {
     start: u64,
     end: u64,
-    text: String,
+    text: &'a str,
 }
 
 /// The entry being built from complete records.
@@ -83,8 +83,10 @@ pub struct ResumePoint {
 }
 
 /// Turns the bytes of a log file into entries, in any number of [`feed`](Self::feed) calls:
-/// how the bytes are split never changes the entries.
-#[derive(Debug)]
+/// how the bytes are split never changes the entries. [`finish`](Self::finish) consumes it:
+/// a caller that still needs [`resume_point`](Self::resume_point) for the last entries
+/// clones it first.
+#[derive(Clone, Debug)]
 pub struct EntryParser {
     /// The bytes of the record being read, line end not yet seen.
     raw: Vec<u8>,
@@ -288,7 +290,8 @@ impl EntryParser {
 
     /// Takes `raw[..len]` as one record whose content is `raw[..content]`.
     fn record(&mut self, content: usize, len: usize, out: &mut Vec<Entry>) {
-        let raw: Vec<u8> = self.raw.drain(..len).collect();
+        // Taken out for the call, then put back emptied: its buffer is reused.
+        let mut raw = std::mem::take(&mut self.raw);
         let start = self.raw_start;
         self.raw_start += len as u64;
         let content = &raw[..content];
@@ -296,24 +299,27 @@ impl EntryParser {
             Some(rest) if start == 0 => rest,
             _ => content,
         };
-        let text = String::from_utf8_lossy(content).into_owned();
+        let text = String::from_utf8_lossy(content);
         self.take(
             &Record {
                 start,
                 end: self.raw_start,
-                text,
+                text: &text,
             },
             out,
         );
+        drop(text);
+        raw.drain(..len);
+        self.raw = raw;
     }
 
     /// Adds one record to the entries.
     fn take(&mut self, record: &Record, out: &mut Vec<Entry>) {
-        let (stamp, rest) = split_stamp(&record.text);
+        let (stamp, rest) = split_stamp(record.text);
         let Some(stamp) = stamp else {
             // A continuation, or a header line.
             let kind = if self.in_header {
-                if let Some(start) = current_time(&record.text) {
+                if let Some(start) = current_time(record.text) {
                     self.anchor = Some(start);
                 }
                 EntryKind::Header
@@ -324,7 +330,7 @@ impl EntryParser {
                 .open
                 .get_or_insert_with(|| Open::new(record.start, None, kind));
             let first = open.end == open.start;
-            open.push(record.end, &record.text, first);
+            open.push(record.end, record.text, first);
             return;
         };
         self.in_header = false;

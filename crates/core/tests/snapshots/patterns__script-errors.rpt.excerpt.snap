@@ -1,0 +1,54 @@
+---
+source: crates/core/tests/patterns.rs
+expression: summary
+---
+[
+    (
+        "Startup (mod loading)",
+        Noise,
+        5,
+        5,
+    ),
+    (
+        "Undefined variable in expression: _undefinedthing (C:\\Users\\user\\Documents\\Arma 3\\missions\\error_generator.VR\\e1_undefined.sqf, line 4)",
+        Error,
+        1,
+        1,
+    ),
+    (
+        "Missing ] (C:\\Users\\user\\Documents\\Arma 3\\missions\\error_generator.VR\\e4_syntax.sqf, line 2)",
+        Error,
+        1,
+        1,
+    ),
+    (
+        "Suspending not allowed in this context (C:\\Users\\user\\Documents\\Arma 3\\missions\\error_generator.VR\\e5_suspend.sqf, line 3)",
+        Error,
+        1,
+        1,
+    ),
+    (
+        "Generic error in expression (C:\\Users\\user\\Documents\\Arma 3\\missions\\error_generator.VR\\e2_type.sqf, line 2)",
+        Error,
+        1,
+        1,
+    ),
+    (
+        "Undefined variable in expression: _missingvar (C:\\Users\\user\\Documents\\Arma 3\\missions\\error_generator.VR\\e3_multiline.sqf, line 5)",
+        Error,
+        1,
+        1,
+    ),
+    (
+        "Undefined variable in expression: _notdefined (C:\\Users\\user\\Documents\\Arma 3\\missions\\error_generator.VR\\e6_fn.sqf, line 3)",
+        Error,
+        1,
+        1,
+    ),
+    (
+        "Undefined variable in expression: _nope (C:\\Users\\user\\Documents\\Arma 3\\missions\\error_generator.VR\\e7_storm.sqf, line 3)",
+        Error,
+        3,
+        1,
+    ),
+]

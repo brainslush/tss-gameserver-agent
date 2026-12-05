@@ -165,6 +165,7 @@ fn response() -> impl Strategy<Value = Response> {
                     last: None,
                     buckets: vec![1, 2, 3],
                     samples: vec![],
+                    values: vec![],
                 }],
             }
         }),
@@ -348,11 +349,46 @@ fn operation_finished_wire_shape_is_pinned() {
 }
 
 #[test]
-fn current_version_is_1_1() {
+fn current_version_is_1_2() {
     assert_eq!(
         ProtocolVersion::CURRENT,
-        ProtocolVersion { major: 1, minor: 1 }
+        ProtocolVersion { major: 1, minor: 2 }
     );
+    assert_eq!(ProtocolVersion::CURRENT.to_string(), "1.2");
+}
+
+#[test]
+fn pattern_group_without_values_parses() {
+    let text = r#"{"id":1,"template":"Slow network for player name=<*>","severity":"error","count":3,"first":null,"last":null,"buckets":[1,2],"samples":[]}"#;
+    let group: PatternGroup = serde_json::from_str(text).unwrap();
+    assert_eq!(group.values, vec![]);
+}
+
+#[test]
+fn pattern_group_values_round_trip() {
+    let group = PatternGroup {
+        id: GroupId::new(1),
+        template: "Slow network for player name=<*>".to_owned(),
+        severity: Severity::Error,
+        count: 3,
+        first: None,
+        last: None,
+        buckets: vec![],
+        samples: vec![],
+        values: vec![PlaceholderValues {
+            position: 0,
+            top: vec![ValueCount {
+                value: "Player1".to_owned(),
+                count: 3,
+                exact: true,
+            }],
+        }],
+    };
+    let text = serde_json::to_string(&group).unwrap();
+    assert!(text.contains(
+        r#""values":[{"position":0,"top":[{"value":"Player1","count":3,"exact":true}]}]"#
+    ));
+    assert_eq!(serde_json::from_str::<PatternGroup>(&text).unwrap(), group);
 }
 
 #[test]
