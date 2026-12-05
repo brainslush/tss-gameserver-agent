@@ -8,6 +8,7 @@ Real output from the production Windows host (2026-12-03/04), copied from the ha
 - `expected-inference.json` holds the test vectors for the inference (#5).
 - `config/` is ours, not host output: example `agent.toml` and `discovered.toml` (#3).
 - `agent-host`'s mock compiles `scm/`, `config/` and `arma/` in (`include_str!`); renaming them breaks the build.
+- `a2s/arma-info-waiting.bin`: an A2S info reply captured from the TSS Combat Server on 2026-12-05 (127.0.0.1:2331, Arma 2.22.154045, no challenge asked, mission "Waiting"); `agent-host`'s A2S tests include it.
 - `tls/` is ours: a test-only CA and `localhost` certificate for the connection tests (see `tls/README.md`).
 
 ## Edits to the handoff material

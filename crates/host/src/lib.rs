@@ -1,5 +1,6 @@
 //! The host backend: the service manager, processes, files and A2S, as a real Windows implementation and a mock.
 
+pub mod a2s;
 mod clock;
 pub mod mock;
 mod port;
