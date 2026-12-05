@@ -1,0 +1,17 @@
+[package]
+name = "agent-test-service"
+description = "A Windows service that only answers start and stop; the dummy for agent-host's SCM test"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "tss-test-service"
+path = "src/main.rs"
+
+[target."cfg(windows)".dependencies]
+windows-service = { workspace = true }

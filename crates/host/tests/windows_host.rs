@@ -1,0 +1,139 @@
+//! The Windows backend against the real host: files, UDP ports and stock services. No admin
+//! needed; the admin-only service-control test is `windows_scm.rs`.
+#![cfg(windows)]
+#![allow(clippy::unwrap_used, reason = "tests")]
+
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::net::UdpSocket;
+use std::time::{Duration, Instant};
+
+use agent_core::config::WinPath;
+use agent_host::{HostBackend, HostError, ScmState, WindowsHost};
+use agent_protocol::ServiceId;
+
+fn win(path: &std::path::Path) -> WinPath {
+    WinPath::parse(path.to_str().unwrap()).unwrap()
+}
+
+fn id(name: &str) -> ServiceId {
+    ServiceId::try_from(name).unwrap()
+}
+
+#[test]
+fn open_shared_reads_while_another_handle_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("server.rpt");
+    let mut writer = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    writer.write_all(b"a\r\n").unwrap();
+    writer.flush().unwrap();
+
+    let mut reader = WindowsHost::new().open_shared(&win(&path)).unwrap();
+    let mut text = String::new();
+    reader.read_to_string(&mut text).unwrap();
+    assert_eq!(text, "a\r\n");
+
+    writer.write_all(b"b\r\n").unwrap();
+    writer.flush().unwrap();
+    text.clear();
+    reader.read_to_string(&mut text).unwrap();
+    assert_eq!(text, "b\r\n");
+}
+
+#[test]
+fn open_shared_survives_delete_and_rename() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.rpt");
+    fs::write(&path, b"content").unwrap();
+    let mut reader = WindowsHost::new().open_shared(&win(&path)).unwrap();
+
+    let moved = dir.path().join("moved.rpt");
+    fs::rename(&path, &moved).unwrap();
+    fs::remove_file(&moved).unwrap();
+
+    let mut text = String::new();
+    reader.read_to_string(&mut text).unwrap();
+    assert_eq!(text, "content");
+}
+
+#[test]
+fn list_dir_lists_files_only() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.rpt"), b"abc").unwrap();
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    let host = WindowsHost::new();
+
+    let entries = host.list_dir(&win(dir.path())).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].name, "a.rpt");
+    assert_eq!(entries[0].size, 3);
+
+    let missing = win(&dir.path().join("missing"));
+    assert!(matches!(
+        host.list_dir(&missing),
+        Err(HostError::NotFound(_))
+    ));
+}
+
+#[test]
+fn udp_port_in_use_sees_v4_and_v6() {
+    let host = WindowsHost::new();
+    let v4 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = v4.local_addr().unwrap().port();
+    assert!(host.udp_port_in_use(port).unwrap());
+    drop(v4);
+    let t0 = Instant::now();
+    while host.udp_port_in_use(port).unwrap() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "port {port} stayed bound"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let v6 = UdpSocket::bind("[::1]:0").unwrap();
+    assert!(
+        host.udp_port_in_use(v6.local_addr().unwrap().port())
+            .unwrap()
+    );
+}
+
+#[test]
+fn unknown_service_is_typed() {
+    let name = id(&format!("no-such-service-{}", std::process::id()));
+    assert_eq!(
+        WindowsHost::new().status(&name),
+        Err(HostError::UnknownService(name))
+    );
+}
+
+#[test]
+fn a_stock_service_has_a_status() {
+    let host = WindowsHost::new();
+    let status = host.status(&id("EventLog")).unwrap();
+    assert_eq!(status.state, ScmState::Running);
+    assert!(status.pid.is_some());
+
+    let services = host.services().unwrap();
+    let event_log = services
+        .iter()
+        .find(|s| s.name.as_str().eq_ignore_ascii_case("EventLog"))
+        .unwrap();
+    assert!(
+        event_log.path_name.to_ascii_lowercase().contains("svchost"),
+        "{}",
+        event_log.path_name
+    );
+}
+
+#[test]
+fn game_process_of_a_wrapper_without_game_is_none() {
+    assert_eq!(
+        WindowsHost::new().game_process(&id("EventLog")).unwrap(),
+        None
+    );
+}

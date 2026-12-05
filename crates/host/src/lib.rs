@@ -1,5 +1,6 @@
 //! The host backend: the service manager, processes, files and A2S, as a real Windows implementation and a mock.
 
+pub mod a2s;
 mod clock;
 pub mod mock;
 mod port;
@@ -14,6 +15,10 @@ pub mod sddl;
 pub mod service_sid;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub use windows::WindowsHost;
 
 /// The agent's Windows service name; its virtual account is `NT SERVICE\tss-gameserver-agent`.
 pub const SERVICE_NAME: &str = "tss-gameserver-agent";
+#[cfg_attr(not(windows), allow(dead_code))]
+mod windows_rules;

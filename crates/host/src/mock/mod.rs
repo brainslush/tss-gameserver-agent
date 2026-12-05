@@ -28,6 +28,7 @@ use services::{Live, Pids, START_PENDING, STOP_PENDING, Service};
 
 /// The fake A2S answer of a server that is online.
 const A2S_MAP: &str = "Altis";
+const A2S_MISSION: &str = "Waiting";
 const A2S_MAX_PLAYERS: u8 = 40;
 
 /// The mock host. Clones share the same host.
@@ -63,7 +64,7 @@ impl State {
             {
                 let game = GameProcess {
                     pid: self.pids.next(),
-                    started_at: started + START_PENDING,
+                    started_at: Some(started + START_PENDING),
                 };
                 service.state = ScmState::Running;
                 service.game = Some(game);
@@ -71,7 +72,7 @@ impl State {
                     && let Some(name) = role.console_log(game.pid)
                 {
                     self.files
-                        .create(role.profiles_dir(), &name, game.started_at);
+                        .create(role.profiles_dir(), &name, started + START_PENDING);
                 }
             }
             if let Some(live) = &mut service.live {
@@ -140,7 +141,7 @@ impl MockHost {
                 if let Some(role) = &service.role
                     && let Some(name) = role.console_log(game.pid)
                 {
-                    files.create(role.profiles_dir(), &name, game.started_at);
+                    files.create(role.profiles_dir(), &name, started + START_PENDING);
                 }
             }
         }
@@ -284,6 +285,7 @@ impl HostBackend for MockHost {
             .any(|s| s.ports().is_some_and(|(_, q)| q == addr.port()) && s.online(now));
         Ok(online.then(|| A2sInfo {
             map: A2S_MAP.to_owned(),
+            mission: A2S_MISSION.to_owned(),
             players: 0,
             max_players: A2S_MAX_PLAYERS,
         }))

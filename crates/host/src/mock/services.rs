@@ -212,7 +212,7 @@ pub(super) fn load(now: SystemTime, pids: &mut Pids) -> Result<Vec<Service>, Str
             service.pid = Some(pids.next());
             service.game = Some(GameProcess {
                 pid: pids.next(),
-                started_at: started + START_PENDING,
+                started_at: Some(started + START_PENDING),
             });
             service.started_at = Some(started);
         }
