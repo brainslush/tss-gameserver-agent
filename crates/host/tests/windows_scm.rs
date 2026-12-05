@@ -9,7 +9,9 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use agent_host::{HostBackend, HostError, ScmState, ServiceStatus, StartMode, WindowsHost};
+use agent_host::{
+    EventSink, HostBackend, HostError, HostEvent, ScmState, ServiceStatus, StartMode, WindowsHost,
+};
 use agent_protocol::ServiceId;
 use windows_service::service::{
     ServiceAccess, ServiceErrorControl, ServiceInfo, ServiceStartType, ServiceState, ServiceType,
@@ -148,7 +150,18 @@ fn install_query_start_stop() {
     );
     assert_eq!(host.stop(&id), Err(HostError::NotActive));
 
+    let (tx, events) = std::sync::mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    let sink: EventSink = std::sync::Arc::new(move |e| {
+        let _ = tx.lock().unwrap().send(e);
+    });
+    let watch = host.watch(std::slice::from_ref(&id), &[], sink).unwrap();
     host.start(&id).unwrap();
+    assert_eq!(
+        events.recv_timeout(Duration::from_secs(10)).unwrap(),
+        HostEvent::Service(id.clone())
+    );
+    drop(watch);
     let running = wait_for(&host, &id, ScmState::Running);
     assert!(running.pid.is_some());
     assert_eq!(host.start(&id), Err(HostError::NotStopped));

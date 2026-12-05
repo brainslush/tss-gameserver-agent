@@ -5,8 +5,9 @@
 )]
 
 use std::path::Path;
+use std::time::Duration;
 
-use agent_core::config::DiscoveredService;
+use agent_core::config::{DiscoveredService, SitePolicy};
 use agent_core::{Config, ConfigError, Problem};
 use agent_protocol::ServiceId;
 
@@ -206,4 +207,56 @@ fn invalid_regex_is_a_problem() {
         problems(&text, None).as_slice(),
         [Problem::Allowlist(_)]
     ));
+}
+
+#[test]
+fn follow_interval_defaults_to_250_ms() {
+    let config = Config::parse(AGENT, None).unwrap();
+    assert_eq!(config.follow_interval(), Duration::from_millis(250));
+    let set = format!("follow_interval_ms = 500\n{AGENT}");
+    assert_eq!(
+        Config::parse(&set, None).unwrap().follow_interval(),
+        Duration::from_millis(500)
+    );
+}
+
+#[test]
+fn follow_interval_out_of_range_is_a_problem() {
+    for ms in [40, 6000] {
+        let text = format!("follow_interval_ms = {ms}\n{AGENT}");
+        assert_eq!(problems(&text, None), vec![Problem::BadFollowInterval]);
+    }
+}
+
+fn with_site(site: &str) -> String {
+    AGENT.replace("https://tactical-stealth-squad.de", site)
+}
+
+#[test]
+fn loopback_policy_accepts_http_localhost() {
+    for site in [
+        "http://localhost:8080",
+        "http://127.0.0.1",
+        "http://[::1]:3000",
+        "https://localhost",
+    ] {
+        let config = Config::parse_with(&with_site(site), None, SitePolicy::LoopbackOnly);
+        assert!(config.is_ok(), "{site}: {config:?}");
+    }
+}
+
+#[test]
+fn loopback_policy_refuses_remote_site() {
+    match Config::parse_with(AGENT, None, SitePolicy::LoopbackOnly) {
+        Err(ConfigError::Invalid(p)) => assert_eq!(p, vec![Problem::SiteNotLoopback]),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn https_only_still_refuses_http_localhost() {
+    assert_eq!(
+        problems(&with_site("http://localhost:8080"), None),
+        vec![Problem::SiteNotHttps]
+    );
 }

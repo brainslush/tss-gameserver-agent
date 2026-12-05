@@ -6,7 +6,7 @@ use std::fmt;
 
 use agent_protocol::{InstanceId, ServiceId};
 
-use crate::config::Instance;
+use crate::config::{Discovered, DiscoveredService, Instance};
 use crate::inference::{Inferred, Role};
 
 /// The instances found, and what couldn't be grouped.
@@ -86,10 +86,60 @@ pub fn slug(name: &str) -> String {
     out
 }
 
+/// What grouping needs to know about one service.
+enum Side {
+    Server { game_port: u16 },
+    Headless { port: u16 },
+}
+
 /// Groups services into instances: the configured ones verbatim, then each remaining server
 /// with the remaining headless clients that connect to its game port.
 #[must_use]
 pub fn group(inferred: &[Inferred], configured: &BTreeMap<InstanceId, Instance>) -> Grouping {
+    group_sides(
+        inferred.iter().map(|i| {
+            let side = match &i.role {
+                Role::Server { game_port, .. } => Side::Server {
+                    game_port: *game_port,
+                },
+                Role::HeadlessClient { connect_port, .. } => Side::Headless {
+                    port: *connect_port,
+                },
+            };
+            (&i.service, side)
+        }),
+        configured,
+    )
+}
+
+/// [`group`] over what `discovered.toml` recorded.
+#[must_use]
+pub fn group_discovered(
+    discovered: &Discovered,
+    configured: &BTreeMap<InstanceId, Instance>,
+) -> Grouping {
+    group_sides(
+        discovered.services().iter().map(|(service, d)| {
+            let side = match d {
+                DiscoveredService::Server { game_port, .. } => Side::Server {
+                    game_port: *game_port,
+                },
+                DiscoveredService::HeadlessClient {
+                    connects_to_port, ..
+                } => Side::Headless {
+                    port: *connects_to_port,
+                },
+            };
+            (service, side)
+        }),
+        configured,
+    )
+}
+
+fn group_sides<'a>(
+    services: impl Iterator<Item = (&'a ServiceId, Side)>,
+    configured: &BTreeMap<InstanceId, Instance>,
+) -> Grouping {
     let mut instances = BTreeMap::new();
     let mut taken = BTreeSet::new();
     for (id, instance) in configured {
@@ -105,19 +155,13 @@ pub fn group(inferred: &[Inferred], configured: &BTreeMap<InstanceId, Instance>)
     }
     let mut servers: BTreeMap<u16, Vec<ServiceId>> = BTreeMap::new();
     let mut headless: BTreeMap<u16, Vec<ServiceId>> = BTreeMap::new();
-    for i in inferred.iter().filter(|i| !taken.contains(&i.service)) {
-        match &i.role {
-            Role::Server { game_port, .. } => {
-                servers
-                    .entry(*game_port)
-                    .or_default()
-                    .push(i.service.clone());
+    for (service, side) in services.filter(|(s, _)| !taken.contains(*s)) {
+        match side {
+            Side::Server { game_port } => {
+                servers.entry(game_port).or_default().push(service.clone());
             }
-            Role::HeadlessClient { connect_port, .. } => {
-                headless
-                    .entry(*connect_port)
-                    .or_default()
-                    .push(i.service.clone());
+            Side::Headless { port } => {
+                headless.entry(port).or_default().push(service.clone());
             }
         }
     }

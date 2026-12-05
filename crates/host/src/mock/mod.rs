@@ -9,24 +9,26 @@ mod files;
 mod rpt;
 mod services;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::SystemTime;
 
 use agent_core::config::WinPath;
 use agent_protocol::ServiceId;
 
 use crate::{
-    A2sInfo, Clock, DirEntry, GameProcess, HostBackend, HostError, ScmState, ServiceInfo,
-    ServiceStatus, StartMode,
+    A2sInfo, Clock, DirEntry, EventSink, GameProcess, HostBackend, HostError, HostEvent, ScmState,
+    ServiceInfo, ServiceStatus, StartMode, Watch,
 };
 use files::{Data, Files};
 use rpt::Script;
+pub use services::StartBehavior;
 use services::{Live, Pids, START_PENDING, STOP_PENDING, Service};
 
 /// The fake A2S answer of a server that is online.
+const A2S_NAME: &str = "TSS Combat Server (mock)";
 const A2S_MAP: &str = "Altis";
 const A2S_MISSION: &str = "Waiting";
 const A2S_MAX_PLAYERS: u8 = 40;
@@ -45,9 +47,56 @@ struct State {
     foreign_udp: BTreeSet<u16>,
     pids: Pids,
     files: Files,
+    watchers: Vec<Watcher>,
+    next_watcher: u64,
+    /// Changes not yet delivered to the watchers.
+    changes: Vec<Change>,
+    /// The host's UTC offset in seconds at a time (RPT names and stamps are local time).
+    zone: Zone,
+    /// Per service, how many more `status`/`game_process` calls fail (a transient error).
+    failing_reads: BTreeMap<ServiceId, u32>,
+    /// Whether game start times are unreadable (as for an unprivileged account).
+    hide_start_times: bool,
+}
+
+/// The host's UTC offset in seconds at a time.
+pub type Zone = Arc<dyn Fn(SystemTime) -> i32 + Send + Sync>;
+
+/// `at` as the host's local clock shows it, read as if it were UTC.
+fn local(zone: &Zone, at: SystemTime) -> SystemTime {
+    let offset = zone(at);
+    let d = std::time::Duration::from_secs(u64::from(offset.unsigned_abs()));
+    if offset >= 0 { at + d } else { at - d }
+}
+
+/// One `watch` subscription.
+struct Watcher {
+    id: u64,
+    services: BTreeSet<ServiceId>,
+    /// Lower-cased directory key → the path as the watcher gave it.
+    dirs: BTreeMap<String, WinPath>,
+    sink: EventSink,
+}
+
+/// A change the watchers may want to hear about.
+enum Change {
+    Service(ServiceId),
+    FileCreated { dir: String, name: String },
+    FileRemoved { dir: String, name: String },
 }
 
 impl State {
+    /// Counts down a transient failure set by [`MockHost::fail_next_reads`].
+    fn failing_read(&mut self, service: &ServiceId) -> Result<(), HostError> {
+        match self.failing_reads.get_mut(service) {
+            Some(n) if *n > 0 => {
+                *n -= 1;
+                Err(HostError::Io("injected read failure".to_owned()))
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn service(&mut self, name: &ServiceId) -> Result<&mut Service, HostError> {
         self.services
             .iter_mut()
@@ -55,13 +104,50 @@ impl State {
             .ok_or_else(|| HostError::UnknownService(name.clone()))
     }
 
+    /// Delivers the pending changes to the watchers that asked for them.
+    fn flush(&mut self) {
+        for change in self.changes.drain(..) {
+            for w in &self.watchers {
+                let event = match &change {
+                    Change::Service(name) if w.services.contains(name) => {
+                        HostEvent::Service(name.clone())
+                    }
+                    Change::FileCreated { dir, name } => match w.dirs.get(dir) {
+                        Some(path) => HostEvent::FileCreated {
+                            dir: path.clone(),
+                            name: name.clone(),
+                        },
+                        None => continue,
+                    },
+                    Change::FileRemoved { dir, name } => match w.dirs.get(dir) {
+                        Some(path) => HostEvent::FileRemoved {
+                            dir: path.clone(),
+                            name: name.clone(),
+                        },
+                        None => continue,
+                    },
+                    Change::Service(_) => continue,
+                };
+                (w.sink)(event);
+            }
+        }
+    }
+
     /// Applies every transition and writes every RPT line due by `now`, in time order.
     fn sync(&mut self, now: SystemTime) {
         for service in &mut self.services {
             if service.state == ScmState::StartPending
+                && service.start_behavior != StartBehavior::Hangs
                 && let Some(started) = service.started_at
                 && now >= started + START_PENDING
             {
+                self.changes.push(Change::Service(service.name.clone()));
+                if service.start_behavior == StartBehavior::Fails {
+                    service.state = ScmState::Stopped;
+                    service.pid = None;
+                    service.started_at = None;
+                    continue;
+                }
                 let game = GameProcess {
                     pid: self.pids.next(),
                     started_at: Some(started + START_PENDING),
@@ -73,6 +159,10 @@ impl State {
                 {
                     self.files
                         .create(role.profiles_dir(), &name, started + START_PENDING);
+                    self.changes.push(Change::FileCreated {
+                        dir: files::key(role.profiles_dir().as_str()),
+                        name,
+                    });
                 }
             }
             if let Some(live) = &mut service.live {
@@ -80,8 +170,8 @@ impl State {
                     && *due <= now
                 {
                     if let Some((due, line)) = live.pending.pop_front() {
-                        self.files
-                            .append_data(&live.data, line.render(due).as_bytes(), due);
+                        let text = line.render(local(&self.zone, due));
+                        self.files.append_data(&live.data, text.as_bytes(), due);
                     }
                 }
             }
@@ -91,6 +181,7 @@ impl State {
                     .is_some_and(|t| now >= t + STOP_PENDING)
             {
                 service.state = ScmState::Stopped;
+                self.changes.push(Change::Service(service.name.clone()));
                 // Nothing is written once the process is gone.
                 if let Some(live) = &mut service.live {
                     live.pending.clear();
@@ -104,16 +195,27 @@ impl State {
     }
 }
 
-/// Creates the RPT of a run started at `at` and queues its start lines.
-fn begin_run(service: &mut Service, files: &mut Files, at: SystemTime) {
-    service.live = service.role.as_ref().map(|role| Live {
-        data: files.create(role.profiles_dir(), &rpt::file_name(at), at),
+/// Creates the RPT of a run started at `at` and queues its start lines; returns the change.
+fn begin_run(
+    service: &mut Service,
+    files: &mut Files,
+    zone: &Zone,
+    at: SystemTime,
+) -> Option<Change> {
+    let role = service.role.as_ref()?;
+    let name = rpt::file_name(local(zone, at));
+    service.live = Some(Live {
+        data: files.create(role.profiles_dir(), &name, at),
         pending: Script::new(role.kind())
             .start
             .into_iter()
             .map(|l| (at + l.offset, l))
             .collect(),
     });
+    Some(Change::FileCreated {
+        dir: files::key(role.profiles_dir().as_str()),
+        name,
+    })
 }
 
 impl MockHost {
@@ -135,9 +237,10 @@ impl MockHost {
             .collect();
         let mut files = Files::from_fixtures(&hc_dirs)?;
         let mut services = services;
+        let zone: Zone = Arc::new(|_| 0);
         for service in &mut services {
             if let (Some(started), Some(game)) = (service.started_at, service.game) {
-                begin_run(service, &mut files, started);
+                let _ = begin_run(service, &mut files, &zone, started);
                 if let Some(role) = &service.role
                     && let Some(name) = role.console_log(game.pid)
                 {
@@ -152,6 +255,12 @@ impl MockHost {
                 foreign_udp: BTreeSet::new(),
                 pids,
                 files,
+                watchers: Vec::new(),
+                next_watcher: 0,
+                changes: Vec::new(),
+                zone,
+                failing_reads: BTreeMap::new(),
+                hide_start_times: false,
             }),
         })))
     }
@@ -175,13 +284,41 @@ impl MockHost {
     /// # Errors
     /// `NotFound` when there is no such file.
     pub fn delete(&self, file: &WinPath) -> Result<(), HostError> {
-        self.lock().files.delete(file)
+        let mut state = self.lock();
+        let (dir, name) = state.files.delete(file)?;
+        state.changes.push(Change::FileRemoved { dir, name });
+        state.flush();
+        Ok(())
+    }
+
+    /// The host's time zone from now on: its UTC offset in seconds at a time. RPTs created
+    /// and lines written from now on use it; the fixtures' runs are named in UTC.
+    pub fn set_zone(&self, zone: impl Fn(SystemTime) -> i32 + Send + Sync + 'static) {
+        self.lock().zone = Arc::new(zone);
+    }
+
+    /// The next `count` `status` and `game_process` calls for `service` fail with an I/O error.
+    pub fn fail_next_reads(&self, service: &ServiceId, count: u32) {
+        self.lock().failing_reads.insert(service.clone(), count);
+    }
+
+    /// Whether `game_process` hides the game's start time (as for an unprivileged account).
+    pub fn hide_start_times(&self, hide: bool) {
+        self.lock().hide_start_times = hide;
+    }
+
+    /// What the next starts of `service` do (unknown services are ignored).
+    pub fn set_start_behavior(&self, service: &ServiceId, behavior: StartBehavior) {
+        if let Ok(s) = self.lock().service(service) {
+            s.start_behavior = behavior;
+        }
     }
 
     /// The state, synced to the clock.
     fn lock(&self) -> MutexGuard<'_, State> {
         let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.sync(self.0.clock.now());
+        state.flush();
         state
     }
 }
@@ -194,7 +331,9 @@ impl HostBackend for MockHost {
     }
 
     fn status(&self, service: &ServiceId) -> Result<ServiceStatus, HostError> {
-        Ok(self.lock().service(service)?.status())
+        let mut state = self.lock();
+        state.failing_read(service)?;
+        Ok(state.service(service)?.status())
     }
 
     fn start(&self, service: &ServiceId) -> Result<(), HostError> {
@@ -204,6 +343,7 @@ impl HostBackend for MockHost {
             services,
             pids,
             files,
+            zone,
             ..
         } = &mut *state;
         let service = services
@@ -219,8 +359,13 @@ impl HostBackend for MockHost {
         service.state = ScmState::StartPending;
         service.pid = Some(pids.next());
         service.started_at = Some(now);
-        begin_run(service, files, now);
+        let mut changes = vec![Change::Service(service.name.clone())];
+        if service.start_behavior == StartBehavior::Normal {
+            changes.extend(begin_run(service, files, zone, now));
+        }
+        state.changes.extend(changes);
         state.sync(now);
+        state.flush();
         Ok(())
     }
 
@@ -232,6 +377,7 @@ impl HostBackend for MockHost {
             ScmState::Running => {
                 service.state = ScmState::StopPending;
                 service.stop_requested_at = Some(now);
+                let name = service.name.clone();
                 if let (Some(role), Some(live)) = (&service.role, &mut service.live) {
                     let script = Script::new(role.kind());
                     // A server stopped while loading never reaches its later start lines.
@@ -239,6 +385,8 @@ impl HostBackend for MockHost {
                     live.pending
                         .extend(script.stop.into_iter().map(|l| (now + l.offset, l)));
                 }
+                state.changes.push(Change::Service(name));
+                state.flush();
                 Ok(())
             }
             ScmState::Stopped => Err(HostError::NotActive),
@@ -247,7 +395,13 @@ impl HostBackend for MockHost {
     }
 
     fn game_process(&self, service: &ServiceId) -> Result<Option<GameProcess>, HostError> {
-        Ok(self.lock().service(service)?.game)
+        let mut state = self.lock();
+        state.failing_read(service)?;
+        let hide = state.hide_start_times;
+        Ok(state.service(service)?.game.map(|g| GameProcess {
+            started_at: g.started_at.filter(|_| !hide),
+            ..g
+        }))
     }
 
     fn udp_port_in_use(&self, port: u16) -> Result<bool, HostError> {
@@ -284,11 +438,43 @@ impl HostBackend for MockHost {
             .iter()
             .any(|s| s.ports().is_some_and(|(_, q)| q == addr.port()) && s.online(now));
         Ok(online.then(|| A2sInfo {
+            name: A2S_NAME.to_owned(),
             map: A2S_MAP.to_owned(),
             mission: A2S_MISSION.to_owned(),
             players: 0,
             max_players: A2S_MAX_PLAYERS,
         }))
+    }
+
+    fn watch(
+        &self,
+        services: &[ServiceId],
+        dirs: &[WinPath],
+        sink: EventSink,
+    ) -> Result<Watch, HostError> {
+        let mut state = self.lock();
+        let id = state.next_watcher;
+        state.next_watcher += 1;
+        state.watchers.push(Watcher {
+            id,
+            services: services.iter().cloned().collect(),
+            dirs: dirs
+                .iter()
+                .map(|d| (files::key(d.as_str()), d.clone()))
+                .collect(),
+            sink,
+        });
+        let inner: Weak<Inner> = Arc::downgrade(&self.0);
+        Ok(Watch::new(move || {
+            if let Some(inner) = inner.upgrade() {
+                let mut state = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
+                state.watchers.retain(|w| w.id != id);
+            }
+        }))
+    }
+
+    fn utc_offset(&self, at: SystemTime) -> Result<i32, HostError> {
+        Ok((self.lock().zone)(at))
     }
 }
 

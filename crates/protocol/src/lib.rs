@@ -14,7 +14,7 @@ mod time;
 mod version;
 
 pub use codec::{DecodeError, MAX_FRAME_BYTES, decode, encode};
-pub use control::{Action, ControlError};
+pub use control::{Action, ControlError, OperationAction, OperationResult, OperationStep, Target};
 pub use frame::{Actor, Frame, Push, RefuseReason, Request, Response};
 pub use handshake::{HexError, Nonce, SIGNATURE_DOMAIN, Signature, signature_payload};
 pub use ids::{

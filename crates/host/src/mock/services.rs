@@ -102,6 +102,20 @@ pub(super) struct Service {
     pub role: Option<Role>,
     /// The RPT this run writes, and its lines still to come.
     pub live: Option<Live>,
+    /// What the next starts do.
+    pub start_behavior: StartBehavior,
+}
+
+/// What a mock start does, for tests of failing starts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StartBehavior {
+    /// Pending for a second, then running with a game process.
+    #[default]
+    Normal,
+    /// Pending for a second, then stopped again without a game process (the wrapper exited).
+    Fails,
+    /// Stays start-pending.
+    Hangs,
 }
 
 /// An RPT being written by a mock run.
@@ -205,6 +219,7 @@ pub(super) fn load(now: SystemTime, pids: &mut Pids) -> Result<Vec<Service>, Str
             stop_requested_at: None,
             role,
             live: None,
+            start_behavior: StartBehavior::Normal,
         };
         if running {
             let started = now.checked_sub(ALREADY_RUNNING_FOR).unwrap_or(now);

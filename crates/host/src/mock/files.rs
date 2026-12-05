@@ -35,7 +35,7 @@ pub(super) struct Files {
     dirs: BTreeMap<String, Dir>,
 }
 
-fn key(s: &str) -> String {
+pub(super) fn key(s: &str) -> String {
     s.trim_end_matches('\\').to_ascii_lowercase()
 }
 
@@ -164,14 +164,16 @@ impl Files {
         }
     }
 
-    pub fn delete(&mut self, path: &WinPath) -> Result<(), HostError> {
+    /// Deletes a file; returns its directory's key and its name.
+    pub fn delete(&mut self, path: &WinPath) -> Result<(String, String), HostError> {
         let not_found = || HostError::NotFound(path.to_string());
         let (dir, name) = split(path).ok_or_else(not_found)?;
-        self.dirs
+        let removed = self
+            .dirs
             .get_mut(&dir)
             .and_then(|d| d.files.remove(&name.to_ascii_lowercase()))
-            .map(|_| ())
-            .ok_or_else(not_found)
+            .ok_or_else(not_found)?;
+        Ok((dir, removed.name))
     }
 }
 

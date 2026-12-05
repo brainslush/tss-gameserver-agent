@@ -15,6 +15,7 @@ const CHALLENGE: &[u8] = &[0xFF, 0xFF, 0xFF, 0xFF, 0x41, 0x01, 0x02, 0x03, 0x04]
 
 fn waiting() -> A2sInfo {
     A2sInfo {
+        name: "=TSS= Combat Server - www.tactical-stealth-squad.de @ Joined Se".into(),
         map: String::new(),
         mission: "Waiting".into(),
         players: 0,

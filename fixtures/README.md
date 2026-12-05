@@ -11,6 +11,17 @@ Real output from the production Windows host (2026-12-03/04), copied from the ha
 - `a2s/arma-info-waiting.bin`: an A2S info reply captured from the TSS Combat Server on 2026-12-05 (127.0.0.1:2331, Arma 2.22.154045, no challenge asked, mission "Waiting"); `agent-host`'s A2S tests include it.
 - `tls/` is ours: a test-only CA and `localhost` certificate for the connection tests (see `tls/README.md`).
 
+## Running the agent on the fixtures (`--mock`)
+
+`agent run --mock` serves a fake host built from these fixtures (the mock's services, RPTs and A2S answers, running on the real clock), so tss-page can be developed against it on any machine:
+
+1. Copy `config/` to a directory of your own, e.g. `~/tss-agent-dev/`.
+2. In its `agent.toml`, set `site_url = "http://localhost:<port>"`, the address of your local tss-page. With `--mock` the site must be on this machine (`localhost`, `127.0.0.1` or `[::1]`); `http` is allowed and is dialled as `ws://`.
+3. `tss-gameserver-agent --config-dir ~/tss-agent-dev keygen` and register the printed public key with your tss-page.
+4. `tss-gameserver-agent --config-dir ~/tss-agent-dev run --mock`.
+
+Control requests act on the mock only, and are written to `audit.jsonl` in that directory. Without `--mock`, `agent run` needs Windows.
+
 ## Edits to the handoff material
 
 - 2026-12-04, owner decision: Servy is removed from the host. Deleted `servy/`, `reference/Stop-ArmaGracefully.ps1` (the Servy pre-stop hook), `panel-config.example.yaml` (replaced by `config/`), and the Servy and Sahara entries of `expected-inference.json`. The host snapshot in `scm/` and the RPT excerpts stay unedited, so they still mention Servy where they did.

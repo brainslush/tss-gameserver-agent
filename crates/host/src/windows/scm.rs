@@ -34,7 +34,7 @@ fn error(e: &windows_service::Error, service: &ServiceId) -> HostError {
     )
 }
 
-fn open(service: &ServiceId, access: ServiceAccess) -> Result<Service, HostError> {
+pub(super) fn open(service: &ServiceId, access: ServiceAccess) -> Result<Service, HostError> {
     manager()?
         .open_service(service.as_str(), access)
         .map_err(|e| error(&e, service))

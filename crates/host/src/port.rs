@@ -8,6 +8,7 @@
 use std::fmt;
 use std::io::{Read, Seek};
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use agent_core::config::WinPath;
@@ -68,6 +69,8 @@ pub struct DirEntry {
 /// A game server's answer to an A2S info query.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct A2sInfo {
+    /// The server name, as Arma cuts it (63 bytes).
+    pub name: String,
     /// Empty while Arma waits for a mission.
     pub map: String,
     /// The A2S "game" field: Arma puts `Waiting` there while no mission runs and the mission
@@ -75,6 +78,58 @@ pub struct A2sInfo {
     pub mission: String,
     pub players: u8,
     pub max_players: u8,
+}
+
+/// Something changed on the host. Events say what to look at, not the new state: the receiver
+/// re-reads the facts, so a late or merged event can only make a state later, never wrong.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostEvent {
+    /// A watched service's state or process changed.
+    Service(ServiceId),
+    /// A file appeared in a watched directory.
+    FileCreated { dir: WinPath, name: String },
+    /// A file disappeared from a watched directory.
+    FileRemoved { dir: WinPath, name: String },
+    /// Events may have been lost: re-read everything.
+    Resync,
+}
+
+/// Where a watch delivers its events. Called from any thread, possibly while the host holds a
+/// lock: it must not call the host (send the event on a channel instead).
+pub type EventSink = Arc<dyn Fn(HostEvent) + Send + Sync>;
+
+/// A running subscription; dropping it stops the events.
+pub struct Watch {
+    stop: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl Watch {
+    /// A watch that runs `stop` when dropped.
+    pub fn new(stop: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            stop: Some(Box::new(stop)),
+        }
+    }
+
+    /// A watch with nothing to stop.
+    #[must_use]
+    pub fn none() -> Self {
+        Self { stop: None }
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            stop();
+        }
+    }
+}
+
+impl fmt::Debug for Watch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Watch")
+    }
 }
 
 /// Why a host call failed.
@@ -174,6 +229,26 @@ pub trait HostBackend: Send + Sync {
     /// # Errors
     /// When the query can't be sent at all.
     fn a2s_info(&self, addr: SocketAddr) -> Result<Option<A2sInfo>, HostError>;
+
+    /// Delivers events for `services` (state or process changes) and for files created or
+    /// removed in `dirs` until the returned [`Watch`] is dropped. Directories that don't exist
+    /// are skipped. (Windows: `NotifyServiceStatusChangeW` and `ReadDirectoryChangesW` on one
+    /// thread.)
+    ///
+    /// # Errors
+    /// When the subscription can't be set up at all.
+    fn watch(
+        &self,
+        services: &[ServiceId],
+        dirs: &[WinPath],
+        sink: EventSink,
+    ) -> Result<Watch, HostError>;
+
+    /// The host's local time minus UTC at `at`, in seconds (RPT names are local time).
+    ///
+    /// # Errors
+    /// When the time zone can't be read.
+    fn utc_offset(&self, at: SystemTime) -> Result<i32, HostError>;
 }
 
 #[cfg(test)]

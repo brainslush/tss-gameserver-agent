@@ -2,11 +2,15 @@
 #![allow(clippy::unwrap_used, reason = "tests")]
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use std::time::SystemTime;
 
-use agent_host::mock::MockHost;
-use agent_host::{A2sInfo, Clock, HostBackend, HostError, ManualClock, ScmState, StartMode};
+use agent_core::config::WinPath;
+use agent_host::mock::{MockHost, StartBehavior};
+use agent_host::{
+    A2sInfo, Clock, EventSink, HostBackend, HostError, HostEvent, ManualClock, ScmState, StartMode,
+};
 use agent_protocol::ServiceId;
 
 fn id(name: &str) -> ServiceId {
@@ -156,6 +160,7 @@ fn a2s_answers_only_once_online() {
     assert_eq!(
         host.a2s_info(a2s(2331)).unwrap(),
         Some(A2sInfo {
+            name: "TSS Combat Server (mock)".into(),
             map: "Altis".into(),
             mission: "Waiting".into(),
             players: 0,
@@ -163,4 +168,105 @@ fn a2s_answers_only_once_online() {
         })
     );
     assert_eq!(host.a2s_info(a2s(9999)).unwrap(), None);
+}
+
+type Seen = Arc<Mutex<Vec<HostEvent>>>;
+
+fn recorder() -> (EventSink, Seen) {
+    let seen: Seen = Arc::default();
+    let sink_seen = Arc::clone(&seen);
+    let sink: EventSink = Arc::new(move |e| sink_seen.lock().unwrap().push(e));
+    (sink, seen)
+}
+
+const HC2_DIR: &str = r"C:\Games\Arma3\A3MasterTSS\Servers\hc2";
+
+#[test]
+fn start_emits_service_and_file_events() {
+    let (clock, host) = host();
+    let (sink, seen) = recorder();
+    let hc2 = id("TSS-HC2");
+    let dir = WinPath::parse(HC2_DIR).unwrap();
+    let _watch = host
+        .watch(std::slice::from_ref(&hc2), std::slice::from_ref(&dir), sink)
+        .unwrap();
+    host.start(&hc2).unwrap();
+    clock.advance(secs(1));
+    host.status(&hc2).unwrap();
+    let seen = seen.lock().unwrap();
+    // StartPending, then Running.
+    assert_eq!(
+        seen.iter()
+            .filter(|e| **e == HostEvent::Service(hc2.clone()))
+            .count(),
+        2,
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter().any(|e| matches!(
+            e,
+            HostEvent::FileCreated { dir: d, name } if *d == dir && name.starts_with("arma3server_x64_")
+        )),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn stop_emits_pending_and_stopped() {
+    let (clock, host) = host();
+    let (sink, seen) = recorder();
+    let hc1 = id("TSS-HC1");
+    let _watch = host.watch(std::slice::from_ref(&hc1), &[], sink).unwrap();
+    host.stop(&hc1).unwrap();
+    clock.advance(secs(4));
+    host.status(&hc1).unwrap();
+    assert_eq!(seen.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn dropped_watch_gets_no_more_events() {
+    let (_, host) = host();
+    let (sink, seen) = recorder();
+    let hc2 = id("TSS-HC2");
+    drop(host.watch(std::slice::from_ref(&hc2), &[], sink).unwrap());
+    host.start(&hc2).unwrap();
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn unwatched_service_gets_no_events() {
+    let (_, host) = host();
+    let (sink, seen) = recorder();
+    let _watch = host.watch(&[id("TSS-HC1")], &[], sink).unwrap();
+    host.start(&id("TSS-HC2")).unwrap();
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn failing_start_goes_back_to_stopped() {
+    let (clock, host) = host();
+    let hc2 = id("TSS-HC2");
+    host.set_start_behavior(&hc2, StartBehavior::Fails);
+    host.start(&hc2).unwrap();
+    assert_eq!(host.status(&hc2).unwrap().state, ScmState::StartPending);
+    clock.advance(secs(1));
+    assert_eq!(host.status(&hc2).unwrap().state, ScmState::Stopped);
+    assert_eq!(host.game_process(&hc2).unwrap(), None);
+    assert_eq!(host.status(&hc2).unwrap().pid, None);
+}
+
+#[test]
+fn hanging_start_stays_pending() {
+    let (clock, host) = host();
+    let hc2 = id("TSS-HC2");
+    host.set_start_behavior(&hc2, StartBehavior::Hangs);
+    host.start(&hc2).unwrap();
+    clock.advance(secs(120));
+    assert_eq!(host.status(&hc2).unwrap().state, ScmState::StartPending);
+    assert_eq!(host.game_process(&hc2).unwrap(), None);
+}
+
+#[test]
+fn mock_offset_is_zero() {
+    assert_eq!(host().1.utc_offset(SystemTime::now()).unwrap(), 0);
 }

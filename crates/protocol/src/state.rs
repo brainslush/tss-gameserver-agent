@@ -76,7 +76,11 @@ pub struct ServiceStatus {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct A2sInfo {
     pub name: String,
+    /// Empty while Arma waits for a mission.
     pub map: String,
+    /// The A2S "game" field: `Waiting` while no mission runs, else the mission name.
+    #[serde(default)]
+    pub mission: String,
     pub players: u16,
     pub max_players: u16,
 }

@@ -2,12 +2,12 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::control::{Action, ControlError};
+use crate::control::{Action, ControlError, OperationAction, OperationResult, Target};
 use crate::logs::{
     Entry, Filter, LogError, LogFileInfo, LogRef, Page, PatternGroup, SearchPage, SearchQuery,
     TimelinePage,
 };
-use crate::state::{DriftWarning, ServiceStatus, Snapshot};
+use crate::state::{A2sInfo, DriftWarning, ServiceStatus, Snapshot};
 use crate::{
     AccountId, DisplayName, InstanceId, Nonce, ProtocolVersion, RequestId, ServiceId, Signature,
     SubscriptionId,
@@ -135,7 +135,8 @@ pub enum Response {
     Snapshot {
         snapshot: Snapshot,
     },
-    /// The action was accepted; its progress arrives as state pushes.
+    /// The action was accepted; its progress arrives as state pushes, its end as one
+    /// [`Push::OperationFinished`].
     ControlAccepted,
     ControlRejected {
         error: ControlError,
@@ -185,6 +186,18 @@ pub enum Push {
     },
     Drift {
         warnings: Vec<DriftWarning>,
+    },
+    /// An accepted control operation ended (sent once per accepted request).
+    OperationFinished {
+        action: OperationAction,
+        target: Target,
+        actor: Actor,
+        result: OperationResult,
+    },
+    /// An instance's A2S answer changed, or it started or stopped answering.
+    A2sChanged {
+        instance: InstanceId,
+        a2s: Option<A2sInfo>,
     },
     Tail {
         subscription: SubscriptionId,

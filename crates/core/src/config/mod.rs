@@ -8,6 +8,7 @@ mod winpath;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use agent_protocol::{InstanceId, ServiceId};
 
@@ -48,6 +49,21 @@ impl Instance {
     }
 }
 
+/// The follower's interval when `agent.toml` doesn't set one.
+pub const DEFAULT_FOLLOW_INTERVAL: Duration = Duration::from_millis(250);
+/// The range `follow_interval_ms` must be in.
+const FOLLOW_INTERVAL_MS: std::ops::RangeInclusive<u64> = 50..=5000;
+
+/// Which site URLs the config accepts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SitePolicy {
+    /// The production rule: `https` only.
+    HttpsOnly,
+    /// `agent run --mock`: `http` or `https`, but only to this machine, so a fake host can never
+    /// push fake states to a real page.
+    LoopbackOnly,
+}
+
 /// How many control actions are accepted per minute.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RateLimits {
@@ -71,6 +87,9 @@ impl RateLimits {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Problem {
     SiteNotHttps,
+    /// Mock mode: the site isn't `localhost`, `127.0.0.1` or `[::1]`.
+    SiteNotLoopback,
+    BadFollowInterval,
     BadSiteUrl {
         message: String,
     },
@@ -100,6 +119,15 @@ impl fmt::Display for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::SiteNotHttps => f.write_str("site_url must use https"),
+            Self::SiteNotLoopback => f.write_str(
+                "with --mock, site_url must be on this machine (localhost, 127.0.0.1 or [::1])",
+            ),
+            Self::BadFollowInterval => write!(
+                f,
+                "follow_interval_ms must be between {} and {}",
+                FOLLOW_INTERVAL_MS.start(),
+                FOLLOW_INTERVAL_MS.end()
+            ),
             Self::BadSiteUrl { message } => write!(f, "site_url is invalid: {message}"),
             Self::BadRateLimit { field } => write!(f, "rate_limits.{field} must be at least 1"),
             Self::Allowlist(e) => e.fmt(f),
@@ -156,6 +184,7 @@ pub struct Config {
     allowlist: Allowlist,
     instances: BTreeMap<InstanceId, Instance>,
     rate_limits: RateLimits,
+    follow_interval: Duration,
     discovered: Option<Discovered>,
 }
 
@@ -165,6 +194,14 @@ impl Config {
     /// # Errors
     /// See [`ConfigError`].
     pub fn load(dir: &Path) -> Result<Self, ConfigError> {
+        Self::load_with(dir, SitePolicy::HttpsOnly)
+    }
+
+    /// [`Config::load`] with a site policy.
+    ///
+    /// # Errors
+    /// See [`ConfigError`].
+    pub fn load_with(dir: &Path, policy: SitePolicy) -> Result<Self, ConfigError> {
         let read = |name: &str| {
             let file = dir.join(name);
             std::fs::read_to_string(&file).map_err(|e| (file, e))
@@ -183,7 +220,7 @@ impl Config {
                 });
             }
         };
-        Self::parse(&agent, discovered.as_deref())
+        Self::parse_with(&agent, discovered.as_deref(), policy)
     }
 
     /// Parses and checks both files' contents; `discovered` is `None` before the first discovery.
@@ -192,6 +229,18 @@ impl Config {
     /// [`ConfigError::Toml`] for syntax and unknown keys, [`ConfigError::Invalid`] with every
     /// problem found otherwise.
     pub fn parse(agent: &str, discovered: Option<&str>) -> Result<Self, ConfigError> {
+        Self::parse_with(agent, discovered, SitePolicy::HttpsOnly)
+    }
+
+    /// [`Config::parse`] with a site policy.
+    ///
+    /// # Errors
+    /// As [`Config::parse`].
+    pub fn parse_with(
+        agent: &str,
+        discovered: Option<&str>,
+        policy: SitePolicy,
+    ) -> Result<Self, ConfigError> {
         let raw: RawAgent = toml::from_str(agent).map_err(|e| ConfigError::Toml {
             file: AGENT_FILE,
             message: e.to_string(),
@@ -206,7 +255,15 @@ impl Config {
             .transpose()?;
 
         let mut problems = Vec::new();
-        let site_url = parse_site(&raw.site_url, &mut problems);
+        let site_url = parse_site(&raw.site_url, policy, &mut problems);
+        let follow_interval = match raw.follow_interval_ms {
+            None => DEFAULT_FOLLOW_INTERVAL,
+            Some(ms) if FOLLOW_INTERVAL_MS.contains(&ms) => Duration::from_millis(ms),
+            Some(_) => {
+                problems.push(Problem::BadFollowInterval);
+                DEFAULT_FOLLOW_INTERVAL
+            }
+        };
         let rate_limits = parse_rate_limits(&raw.rate_limits, &mut problems);
         let allowlist = Allowlist::new(
             raw.allowlist.mode,
@@ -241,6 +298,7 @@ impl Config {
                 allowlist,
                 instances,
                 rate_limits,
+                follow_interval,
                 discovered,
             }),
             _ => Err(ConfigError::Invalid(problems)),
@@ -273,6 +331,12 @@ impl Config {
         self.rate_limits
     }
 
+    /// How often the log follower reads new lines.
+    #[must_use]
+    pub fn follow_interval(&self) -> Duration {
+        self.follow_interval
+    }
+
     /// `None` until `agent discover` has run.
     #[must_use]
     pub fn discovered(&self) -> Option<&Discovered> {
@@ -280,7 +344,11 @@ impl Config {
     }
 }
 
-fn parse_site(text: &str, problems: &mut Vec<Problem>) -> Option<(String, url::Url)> {
+fn parse_site(
+    text: &str,
+    policy: SitePolicy,
+    problems: &mut Vec<Problem>,
+) -> Option<(String, url::Url)> {
     let url = url::Url::parse(text)
         .map_err(|e| {
             problems.push(Problem::BadSiteUrl {
@@ -288,9 +356,24 @@ fn parse_site(text: &str, problems: &mut Vec<Problem>) -> Option<(String, url::U
             });
         })
         .ok()?;
-    if url.scheme() != "https" {
-        problems.push(Problem::SiteNotHttps);
-        return None;
+    match policy {
+        SitePolicy::HttpsOnly if url.scheme() != "https" => {
+            problems.push(Problem::SiteNotHttps);
+            return None;
+        }
+        SitePolicy::LoopbackOnly => {
+            let loopback = match url.host() {
+                Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                None => false,
+            };
+            if !matches!(url.scheme(), "http" | "https") || !loopback {
+                problems.push(Problem::SiteNotLoopback);
+                return None;
+            }
+        }
+        SitePolicy::HttpsOnly => {}
     }
     let Some(host) = url.host_str() else {
         problems.push(Problem::BadSiteUrl {

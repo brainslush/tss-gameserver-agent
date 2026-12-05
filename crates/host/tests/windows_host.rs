@@ -9,7 +9,7 @@ use std::net::UdpSocket;
 use std::time::{Duration, Instant};
 
 use agent_core::config::WinPath;
-use agent_host::{HostBackend, HostError, ScmState, WindowsHost};
+use agent_host::{EventSink, HostBackend, HostError, HostEvent, ScmState, WindowsHost};
 use agent_protocol::ServiceId;
 
 fn win(path: &std::path::Path) -> WinPath {
@@ -136,4 +136,74 @@ fn game_process_of_a_wrapper_without_game_is_none() {
         WindowsHost::new().game_process(&id("EventLog")).unwrap(),
         None
     );
+}
+
+fn channel_sink() -> (EventSink, std::sync::mpsc::Receiver<HostEvent>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    let sink: EventSink = std::sync::Arc::new(move |e| {
+        let _ = tx.lock().unwrap().send(e);
+    });
+    (sink, rx)
+}
+
+/// The next event, within five seconds.
+fn next_event(rx: &std::sync::mpsc::Receiver<HostEvent>) -> HostEvent {
+    rx.recv_timeout(Duration::from_secs(5)).unwrap()
+}
+
+#[test]
+fn dir_watch_reports_create_and_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sink, rx) = channel_sink();
+    let watched = win(dir.path());
+    let _watch = WindowsHost::new()
+        .watch(&[], std::slice::from_ref(&watched), sink)
+        .unwrap();
+    let file = dir.path().join("a.rpt");
+    fs::write(&file, b"x").unwrap();
+    assert_eq!(
+        next_event(&rx),
+        HostEvent::FileCreated {
+            dir: watched.clone(),
+            name: "a.rpt".into()
+        }
+    );
+    fs::remove_file(&file).unwrap();
+    assert_eq!(
+        next_event(&rx),
+        HostEvent::FileRemoved {
+            dir: watched,
+            name: "a.rpt".into()
+        }
+    );
+}
+
+#[test]
+fn dropping_the_watch_stops_the_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sink, rx) = channel_sink();
+    let watch = WindowsHost::new()
+        .watch(&[], &[win(dir.path())], sink)
+        .unwrap();
+    drop(watch);
+    fs::write(dir.path().join("b.rpt"), b"x").unwrap();
+    assert!(rx.recv_timeout(Duration::from_millis(500)).is_err());
+}
+
+#[test]
+fn missing_dirs_are_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = win(&dir.path().join("gone"));
+    let (sink, _rx) = channel_sink();
+    assert!(WindowsHost::new().watch(&[], &[missing], sink).is_ok());
+}
+
+#[test]
+fn utc_offset_is_whole_quarter_hours() {
+    let offset = WindowsHost::new()
+        .utc_offset(std::time::SystemTime::now())
+        .unwrap();
+    assert_eq!(offset % 900, 0, "{offset}");
+    assert!(offset.abs() <= 14 * 3600, "{offset}");
 }

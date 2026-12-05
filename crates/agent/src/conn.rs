@@ -29,8 +29,10 @@ impl std::error::Error for ConnError {}
 #[must_use]
 pub fn endpoint(site_url: &Url) -> Url {
     let mut url = site_url.clone();
-    // `https` → `wss` is always allowed: both are special schemes.
-    let _ = url.set_scheme("wss");
+    // `https` → `wss` and `http` → `ws` (mock mode on loopback) are always allowed: all four
+    // are special schemes.
+    let scheme = if url.scheme() == "http" { "ws" } else { "wss" };
+    let _ = url.set_scheme(scheme);
     url.set_path("/agent/ws");
     url.set_query(None);
     url.set_fragment(None);
@@ -67,6 +69,12 @@ mod tests {
             endpoint(&site).as_str(),
             "wss://tactical-stealth-squad.de:8443/agent/ws"
         );
+    }
+
+    #[test]
+    fn endpoint_maps_http_to_ws() {
+        let site = Url::parse("http://localhost:8080").unwrap();
+        assert_eq!(endpoint(&site).as_str(), "ws://localhost:8080/agent/ws");
     }
 
     #[test]

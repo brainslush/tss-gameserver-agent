@@ -130,12 +130,142 @@ pub(crate) fn io_error(e: &io::Error, path: &WinPath) -> HostError {
     }
 }
 
+/// A name added to or removed from a watched directory, or "changes were lost".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DirChange {
+    /// Created, or renamed to this name.
+    Added(String),
+    /// Deleted, or renamed away from this name.
+    Removed(String),
+    /// The change buffer overflowed: re-read the directory.
+    Overflow,
+}
+
+const FILE_ACTION_ADDED: u32 = 1;
+const FILE_ACTION_REMOVED: u32 = 2;
+const FILE_ACTION_RENAMED_OLD_NAME: u32 = 4;
+const FILE_ACTION_RENAMED_NEW_NAME: u32 = 5;
+
+fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
+    let b = bytes.get(at..at.checked_add(4)?)?;
+    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// The `FILE_NOTIFY_INFORMATION` records `ReadDirectoryChangesW` filled `bytes` with. No bytes
+/// means the system's buffer overflowed. Stops at the first malformed record.
+pub(crate) fn parse_dir_changes(bytes: &[u8]) -> Vec<DirChange> {
+    if bytes.is_empty() {
+        return vec![DirChange::Overflow];
+    }
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while let (Some(next), Some(action), Some(len)) = (
+        u32_at(bytes, at),
+        u32_at(bytes, at + 4),
+        u32_at(bytes, at + 8),
+    ) {
+        let start = at + 12;
+        let Some(name) = usize::try_from(len)
+            .ok()
+            .and_then(|len| bytes.get(start..start.checked_add(len)?))
+        else {
+            break;
+        };
+        let units: Vec<u16> = name
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        let name = String::from_utf16_lossy(&units);
+        match action {
+            FILE_ACTION_ADDED | FILE_ACTION_RENAMED_NEW_NAME => out.push(DirChange::Added(name)),
+            FILE_ACTION_REMOVED | FILE_ACTION_RENAMED_OLD_NAME => {
+                out.push(DirChange::Removed(name));
+            }
+            _ => {}
+        }
+        if next == 0 {
+            break;
+        }
+        let Some(n) = usize::try_from(next).ok().and_then(|n| at.checked_add(n)) else {
+            break;
+        };
+        at = n;
+    }
+    out
+}
+
+/// Every `SERVICE_NOTIFY_*` state bit except the one for `state` (`dwCurrentState`, 1–7):
+/// registering for the current state would fire at once, again and again.
+pub(crate) fn notify_mask_except(state: u32) -> u32 {
+    const ALL: u32 = 0x7F;
+    match state {
+        1..=7 => ALL & !(1 << (state - 1)),
+        _ => ALL,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn id() -> ServiceId {
         ServiceId::try_from("X").unwrap()
+    }
+
+    /// One `FILE_NOTIFY_INFORMATION` record, padded to a DWORD boundary.
+    fn record(action: u32, name: &str, last: bool) -> Vec<u8> {
+        let name: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let len = (12 + name.len()).next_multiple_of(4);
+        let mut out = Vec::new();
+        let next = if last { 0 } else { u32::try_from(len).unwrap() };
+        out.extend_from_slice(&next.to_le_bytes());
+        out.extend_from_slice(&action.to_le_bytes());
+        out.extend_from_slice(&u32::try_from(name.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(&name);
+        out.resize(len, 0);
+        out
+    }
+
+    #[test]
+    fn dir_changes_parse_every_record() {
+        let mut bytes = record(1, "a.rpt", false);
+        bytes.extend(record(3, "a.rpt", false));
+        bytes.extend(record(4, "old.rpt", false));
+        bytes.extend(record(5, "new.rpt", false));
+        bytes.extend(record(2, "Ä.rpt", true));
+        assert_eq!(
+            parse_dir_changes(&bytes),
+            vec![
+                DirChange::Added("a.rpt".into()),
+                DirChange::Removed("old.rpt".into()),
+                DirChange::Added("new.rpt".into()),
+                DirChange::Removed("Ä.rpt".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_dir_change_buffer_is_an_overflow() {
+        assert_eq!(parse_dir_changes(&[]), vec![DirChange::Overflow]);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn dir_change_parser_never_panics(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..200)) {
+            let _ = parse_dir_changes(&bytes);
+        }
+    }
+
+    #[test]
+    fn notify_mask_leaves_out_the_current_state() {
+        // SERVICE_NOTIFY_* for all seven states is 0x7F.
+        assert_eq!(notify_mask_except(1), 0x7E);
+        assert_eq!(notify_mask_except(4), 0x77);
+        assert_eq!(notify_mask_except(7), 0x3F);
+        assert_eq!(notify_mask_except(0), 0x7F);
+        assert_eq!(notify_mask_except(99), 0x7F);
     }
 
     fn proc(pid: u32, parent: u32, exe: &str) -> ProcessEntry {

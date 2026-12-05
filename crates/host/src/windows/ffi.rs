@@ -12,7 +12,7 @@ use std::ptr;
 
 use windows_sys::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, ERROR_SUCCESS, FILETIME,
-    GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree, NO_ERROR,
+    GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree, NO_ERROR, SYSTEMTIME,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{GetExtendedUdpTable, UDP_TABLE_OWNER_PID};
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
@@ -25,19 +25,30 @@ use windows_sys::Win32::Security::{
     DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
     SECURITY_ATTRIBUTES,
 };
-use windows_sys::Win32::Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL};
+use windows_sys::Win32::Storage::FileSystem::{
+    CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadDirectoryChangesW,
+};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
+use windows_sys::Win32::System::IO::{CancelIoEx, OVERLAPPED};
 use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::System::Services::{
-    CloseServiceHandle, ENUM_SERVICE_STATUS_PROCESSW, EnumServicesStatusExW, OpenSCManagerW,
-    QueryServiceStatusEx, SC_ENUM_PROCESS_INFO, SC_HANDLE, SC_MANAGER_CONNECT,
-    SC_MANAGER_ENUMERATE_SERVICE, SC_STATUS_PROCESS_INFO, SERVICE_STATE_ALL,
-    SERVICE_STATUS_PROCESS, SERVICE_WIN32,
+    CloseServiceHandle, ENUM_SERVICE_STATUS_PROCESSW, EnumServicesStatusExW,
+    NotifyServiceStatusChangeW, OpenSCManagerW, QueryServiceStatusEx, SC_ENUM_PROCESS_INFO,
+    SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE, SC_STATUS_PROCESS_INFO,
+    SERVICE_NOTIFY_2W, SERVICE_NOTIFY_STATUS_CHANGE, SERVICE_STATE_ALL, SERVICE_STATUS_PROCESS,
+    SERVICE_WIN32,
 };
 use windows_sys::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetProcessTimes, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueueUserAPC,
+    SleepEx,
+};
+use windows_sys::Win32::System::Time::{
+    DYNAMIC_TIME_ZONE_INFORMATION, FileTimeToSystemTime, GetDynamicTimeZoneInformation,
+    SystemTimeToFileTime, SystemTimeToTzSpecificLocalTimeEx, TIME_ZONE_ID_INVALID,
 };
 
 use crate::windows_rules::ProcessEntry;
@@ -408,5 +419,302 @@ pub(crate) fn registry_dword(key: &str, value: &str) -> io::Result<Option<u32>> 
         ERROR_SUCCESS => Ok(Some(data)),
         ERROR_FILE_NOT_FOUND => Ok(None),
         rc => Err(win32_error(rc)),
+    }
+}
+
+// ---- Change notifications (service status, directories) and the UTC offset ----
+
+/// 100 ns ticks per second.
+const TICKS_PER_SEC: i64 = 10_000_000;
+
+fn filetime_ticks(ft: FILETIME) -> i64 {
+    (i64::from(ft.dwHighDateTime) << 32) | i64::from(ft.dwLowDateTime)
+}
+
+/// The local time minus UTC at `at`, in seconds, by the host's time-zone rules.
+pub(crate) fn local_utc_offset(at: std::time::SystemTime) -> io::Result<i32> {
+    let since_1601 = at
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| io::Error::other("time before 1970"))?
+        .as_nanos()
+        / 100
+        + u128::from(116_444_736_000_000_000u64);
+    let ticks = u64::try_from(since_1601).map_err(|_| io::Error::other("time out of range"))?;
+    let utc_ft = FILETIME {
+        dwLowDateTime: (ticks & 0xFFFF_FFFF) as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    // SAFETY: all-zero is a valid value for these plain structs.
+    let mut zone: DYNAMIC_TIME_ZONE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `zone` is writable.
+    if unsafe { GetDynamicTimeZoneInformation(&raw mut zone) } == TIME_ZONE_ID_INVALID {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: as above.
+    let mut utc: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    // SAFETY: as above.
+    let mut local: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    // SAFETY: the pointers are to valid, writable locals.
+    let ok = unsafe {
+        FileTimeToSystemTime(&raw const utc_ft, &raw mut utc) != 0
+            && SystemTimeToTzSpecificLocalTimeEx(&raw const zone, &raw const utc, &raw mut local)
+                != 0
+    };
+    if !ok {
+        return Err(io::Error::last_os_error());
+    }
+    let mut local_ft = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    // SAFETY: as above.
+    if unsafe { SystemTimeToFileTime(&raw const local, &raw mut local_ft) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let secs = (filetime_ticks(local_ft) - filetime_ticks(utc_ft)) / TICKS_PER_SEC;
+    i32::try_from(secs).map_err(|_| io::Error::other("offset out of range"))
+}
+
+/// Waits until an APC (a notification callback, an I/O completion or [`wake`]) has run.
+pub(crate) fn sleep_alertable() {
+    // SAFETY: plain call.
+    unsafe { SleepEx(INFINITE, 1) };
+}
+
+/// Runs the APCs already queued for this thread, without waiting.
+fn drain_apcs() {
+    // SAFETY: plain call.
+    unsafe { SleepEx(0, 1) };
+}
+
+unsafe extern "system" fn no_op_apc(_: usize) {}
+
+/// Interrupts [`sleep_alertable`] on `thread`.
+pub(crate) fn wake(thread: std::os::windows::io::RawHandle) -> io::Result<()> {
+    // SAFETY: `thread` is a live thread handle the caller owns (a `JoinHandle`'s); the APC
+    // does nothing.
+    if unsafe { QueueUserAPC(Some(no_op_apc), thread, 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// The notification buffer of one service; lives at a fixed address until dropped.
+struct ServiceSlot {
+    notify: SERVICE_NOTIFY_2W,
+    fired: std::cell::Cell<bool>,
+}
+
+unsafe extern "system" fn service_fired(parameter: *const c_void) {
+    // SAFETY: the system passes the `SERVICE_NOTIFY_2W` we registered, the first field of a
+    // live `ServiceSlot` (see `ServiceNotify::drop`), whose `pContext` points at its `fired`.
+    unsafe {
+        let notify = parameter.cast::<SERVICE_NOTIFY_2W>();
+        let fired = (*notify).pContext.cast::<std::cell::Cell<bool>>();
+        (*fired).set(true);
+    }
+}
+
+/// Status-change notifications for one service, delivered as APCs to the thread that arms
+/// them. Not `Send`: it stays on the watcher thread.
+pub(crate) struct ServiceNotify {
+    service: Option<windows_service::service::Service>,
+    slot: *mut ServiceSlot,
+}
+
+impl ServiceNotify {
+    pub(crate) fn new(service: windows_service::service::Service) -> Self {
+        // SAFETY: all-zero is valid for `SERVICE_NOTIFY_2W` (integers, null pointers, `None`).
+        let notify: SERVICE_NOTIFY_2W = unsafe { std::mem::zeroed() };
+        let slot = Box::into_raw(Box::new(ServiceSlot {
+            notify,
+            fired: std::cell::Cell::new(false),
+        }));
+        Self {
+            service: Some(service),
+            slot,
+        }
+    }
+
+    /// The service's current `dwCurrentState`.
+    pub(crate) fn current_state(&self) -> io::Result<u32> {
+        match &self.service {
+            Some(s) => query_service_status(s).map(|(state, _)| state),
+            None => Err(io::Error::other("closed")),
+        }
+    }
+
+    /// Asks for the next change to any state in `mask` (`SERVICE_NOTIFY_*` bits). Must be
+    /// called on the thread that then waits in [`sleep_alertable`].
+    pub(crate) fn arm(&mut self, mask: u32) -> io::Result<()> {
+        let Some(service) = &self.service else {
+            return Err(io::Error::other("closed"));
+        };
+        // SAFETY: `slot` is a live allocation owned by `self`; no callback for it is pending
+        // (it is armed only after the previous one fired, or for the first time).
+        let code = unsafe {
+            let slot = &mut *self.slot;
+            slot.fired.set(false);
+            slot.notify = std::mem::zeroed();
+            slot.notify.dwVersion = SERVICE_NOTIFY_STATUS_CHANGE;
+            slot.notify.pfnNotifyCallback = Some(service_fired);
+            slot.notify.pContext = (&raw const slot.fired).cast_mut().cast();
+            NotifyServiceStatusChangeW(service.raw_handle(), mask, &raw const slot.notify)
+        };
+        if code == NO_ERROR {
+            Ok(())
+        } else {
+            Err(win32_error(code))
+        }
+    }
+
+    /// Whether the notification fired since [`Self::arm`]; then its error code (0 = success).
+    pub(crate) fn take_fired(&self) -> Option<u32> {
+        // SAFETY: `slot` is live; callbacks run only inside `SleepEx` on this thread, not now.
+        let slot = unsafe { &*self.slot };
+        slot.fired
+            .replace(false)
+            .then_some(slot.notify.dwNotificationStatus)
+    }
+}
+
+impl Drop for ServiceNotify {
+    fn drop(&mut self) {
+        // Closing the handle cancels the pending registration; then run any callback already
+        // queued, so none can touch the slot after it is freed.
+        drop(self.service.take());
+        drain_apcs();
+        // SAFETY: `slot` came from `Box::into_raw` and is freed once; nothing refers to it now.
+        drop(unsafe { Box::from_raw(self.slot) });
+    }
+}
+
+/// 64 KiB, DWORD-aligned, as `ReadDirectoryChangesW` wants.
+const DIR_BUFFER_WORDS: usize = 16 * 1024;
+
+#[repr(C)]
+struct DirSlot {
+    /// First, so the completion routine can find the slot from its `OVERLAPPED` pointer.
+    overlapped: OVERLAPPED,
+    pending: std::cell::Cell<bool>,
+    done: std::cell::Cell<Option<(u32, u32)>>,
+    buffer: Box<[u32]>,
+}
+
+unsafe extern "system" fn dir_completed(error: u32, bytes: u32, overlapped: *mut OVERLAPPED) {
+    // SAFETY: `overlapped` is the first field of a live `#[repr(C)] DirSlot` (see
+    // `DirNotify::drop`, which waits for this routine before freeing it).
+    unsafe {
+        let slot = overlapped.cast::<DirSlot>();
+        (*slot).done.set(Some((error, bytes)));
+        (*slot).pending.set(false);
+    }
+}
+
+/// File-name changes in one directory, as completion routines on the arming thread.
+pub(crate) struct DirNotify {
+    handle: OwnedHandle,
+    slot: *mut DirSlot,
+}
+
+impl DirNotify {
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
+        let wide_path = wide(path.as_os_str());
+        // SAFETY: `wide_path` is NUL-terminated; the other arguments are plain values.
+        let raw = unsafe {
+            CreateFileW(
+                wide_path.as_ptr(),
+                FILE_LIST_DIRECTORY,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+                ptr::null_mut(),
+            )
+        };
+        if raw == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw` is a fresh, valid handle we own.
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        // SAFETY: all-zero is valid for `OVERLAPPED`.
+        let overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        let slot = Box::into_raw(Box::new(DirSlot {
+            overlapped,
+            pending: std::cell::Cell::new(false),
+            done: std::cell::Cell::new(None),
+            buffer: vec![0; DIR_BUFFER_WORDS].into_boxed_slice(),
+        }));
+        Ok(Self { handle, slot })
+    }
+
+    /// Starts the next read of changes. Must be called on the thread that then waits in
+    /// [`sleep_alertable`]; does nothing while a read is pending.
+    pub(crate) fn arm(&mut self) -> io::Result<()> {
+        // SAFETY: `slot` is live and no read is pending (checked), so the system holds no
+        // pointer into it; the buffer and `OVERLAPPED` stay put until the completion runs.
+        let ok = unsafe {
+            let slot = &mut *self.slot;
+            if slot.pending.get() {
+                return Ok(());
+            }
+            slot.overlapped = std::mem::zeroed();
+            slot.done.set(None);
+            let ok = ReadDirectoryChangesW(
+                self.handle.as_raw_handle(),
+                slot.buffer.as_mut_ptr().cast(),
+                u32::try_from(DIR_BUFFER_WORDS * 4).unwrap_or(u32::MAX),
+                0,
+                FILE_NOTIFY_CHANGE_FILE_NAME,
+                ptr::null_mut(),
+                &raw mut slot.overlapped,
+                Some(dir_completed),
+            );
+            if ok != 0 {
+                slot.pending.set(true);
+            }
+            ok
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// The result of a finished read: the records' bytes (none on overflow), or the error.
+    pub(crate) fn take(&self) -> Option<Result<Vec<u8>, u32>> {
+        // SAFETY: `slot` is live; the completion runs only inside `SleepEx` on this thread.
+        let slot = unsafe { &*self.slot };
+        let (error, bytes) = slot.done.take()?;
+        if error != 0 {
+            return Some(Err(error));
+        }
+        let len = usize::try_from(bytes)
+            .unwrap_or(0)
+            .min(DIR_BUFFER_WORDS * 4);
+        Some(Ok(slot
+            .buffer
+            .iter()
+            .flat_map(|w| w.to_ne_bytes())
+            .take(len)
+            .collect()))
+    }
+}
+
+impl Drop for DirNotify {
+    fn drop(&mut self) {
+        // SAFETY: `slot` is live. A pending read is cancelled and its completion routine
+        // (which always runs, with `ERROR_OPERATION_ABORTED` if cancelled) is waited for
+        // before the slot is freed.
+        unsafe {
+            let slot = self.slot;
+            if (*slot).pending.get() {
+                CancelIoEx(self.handle.as_raw_handle(), &raw const (*slot).overlapped);
+                while (*slot).pending.get() {
+                    SleepEx(INFINITE, 1);
+                }
+            }
+            drop(Box::from_raw(slot));
+        }
     }
 }

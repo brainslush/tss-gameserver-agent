@@ -193,7 +193,7 @@ pub fn parse_info(reply: &[u8]) -> Result<A2sInfo, A2sError> {
         return Err(A2sError::NotInfo(kind));
     }
     let _protocol = r.byte()?;
-    let _name = r.string()?;
+    let name = r.string()?;
     let map = r.string()?;
     let _folder = r.string()?;
     let mission = r.string()?;
@@ -204,6 +204,7 @@ pub fn parse_info(reply: &[u8]) -> Result<A2sInfo, A2sError> {
     let _ = r.take(5)?;
     let _version = r.string()?;
     Ok(A2sInfo {
+        name,
         map,
         mission,
         players,

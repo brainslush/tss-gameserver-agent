@@ -9,15 +9,20 @@ mod files;
 mod ports;
 mod process;
 mod scm;
+mod watch;
 
 use std::fs::File;
 use std::net::SocketAddr;
+use std::time::SystemTime;
 
 use agent_core::config::WinPath;
 use agent_protocol::ServiceId;
 
 use crate::a2s::{self, QueryError, StdUdp};
-use crate::{A2sInfo, DirEntry, GameProcess, HostBackend, HostError, ServiceInfo, ServiceStatus};
+use crate::{
+    A2sInfo, DirEntry, EventSink, GameProcess, HostBackend, HostError, ServiceInfo, ServiceStatus,
+    Watch,
+};
 
 /// The host backend on Windows. Holds no handles.
 #[derive(Clone, Copy, Debug, Default)]
@@ -73,5 +78,18 @@ impl HostBackend for WindowsHost {
             QueryError::Io(e) => HostError::Io(format!("A2S to {addr}: {e}")),
             QueryError::Reply(e) => HostError::Io(format!("bad A2S reply from {addr}: {e}")),
         })
+    }
+
+    fn watch(
+        &self,
+        services: &[ServiceId],
+        dirs: &[WinPath],
+        sink: EventSink,
+    ) -> Result<Watch, HostError> {
+        watch::watch(services, dirs, sink)
+    }
+
+    fn utc_offset(&self, at: SystemTime) -> Result<i32, HostError> {
+        ffi::local_utc_offset(at).map_err(|e| HostError::Io(format!("time zone: {e}")))
     }
 }

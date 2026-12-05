@@ -16,6 +16,8 @@ pub(super) struct RawAgent {
     pub instances: BTreeMap<InstanceId, RawInstance>,
     #[serde(default)]
     pub rate_limits: RawRateLimits,
+    /// How often the log follower reads new lines, in milliseconds.
+    pub follow_interval_ms: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]

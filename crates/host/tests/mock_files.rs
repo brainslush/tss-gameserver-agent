@@ -2,12 +2,12 @@
 #![allow(clippy::unwrap_used, reason = "tests")]
 
 use std::io::{Read, Seek, SeekFrom};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 use agent_core::config::WinPath;
 use agent_host::mock::MockHost;
-use agent_host::{HostBackend, HostError, ManualClock};
+use agent_host::{EventSink, HostBackend, HostError, HostEvent, ManualClock};
 use agent_protocol::ServiceId;
 
 const COMBAT: &str = "C:\\Games\\Arma3\\A3MasterTSS\\Servers\\CombatProfile";
@@ -250,4 +250,23 @@ fn snapshot_services_have_a_current_rpt_and_console_log() {
     clock.advance(secs(4));
     let rpt = text(&host, &format!("{COMBAT}\\{}", newest.name));
     assert!(rpt.trim_end().ends_with("not deallocated"));
+}
+
+#[test]
+fn delete_emits_file_removed() {
+    let (_, host) = host();
+    let seen: Arc<Mutex<Vec<HostEvent>>> = Arc::default();
+    let sink_seen = Arc::clone(&seen);
+    let sink: EventSink = Arc::new(move |e| sink_seen.lock().unwrap().push(e));
+    let dir = path(HC2);
+    let _watch = host.watch(&[], std::slice::from_ref(&dir), sink).unwrap();
+    let name = "arma3server_x64_2026-12-04_00-36-57.rpt";
+    host.delete(&path(&format!("{HC2}\\{name}"))).unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![HostEvent::FileRemoved {
+            dir,
+            name: name.into()
+        }]
+    );
 }

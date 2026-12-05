@@ -174,6 +174,59 @@ fn response() -> impl Strategy<Value = Response> {
         Just(Response::Unsupported),
     ]
 }
+fn step() -> impl Strategy<Value = OperationStep> {
+    prop_oneof![
+        service().prop_map(|service| OperationStep::Stop { service }),
+        any::<u16>().prop_map(|port| OperationStep::CheckPort { port }),
+        service().prop_map(|service| OperationStep::Start { service }),
+        service().prop_map(|service| OperationStep::WaitListening { service }),
+    ]
+}
+fn finished() -> impl Strategy<Value = Push> {
+    (
+        prop_oneof![
+            Just(OperationAction::Start),
+            Just(OperationAction::Stop),
+            Just(OperationAction::Restart),
+            Just(OperationAction::RestartInstance),
+        ],
+        prop_oneof![
+            service().prop_map(|service| Target::Service { service }),
+            instance().prop_map(|instance| Target::Instance { instance }),
+        ],
+        actor(),
+        prop_oneof![
+            Just(OperationResult::Succeeded),
+            (step(), text()).prop_map(|(step, message)| OperationResult::Failed {
+                step,
+                error: ControlError::Failed { message }
+            }),
+        ],
+    )
+        .prop_map(|(action, target, actor, result)| Push::OperationFinished {
+            action,
+            target,
+            actor,
+            result,
+        })
+}
+fn a2s_changed() -> impl Strategy<Value = Push> {
+    (
+        instance(),
+        prop::option::of(
+            (text(), text(), text(), any::<u16>(), any::<u16>()).prop_map(
+                |(name, map, mission, players, max_players)| A2sInfo {
+                    name,
+                    map,
+                    mission,
+                    players,
+                    max_players,
+                },
+            ),
+        ),
+    )
+        .prop_map(|(instance, a2s)| Push::A2sChanged { instance, a2s })
+}
 fn frame() -> impl Strategy<Value = Frame> {
     prop_oneof![
         any::<[u8; 32]>().prop_map(|n| Frame::Challenge {
@@ -195,6 +248,8 @@ fn frame() -> impl Strategy<Value = Frame> {
         status().prop_map(|status| Frame::Push {
             body: Push::StateChanged { status }
         }),
+        finished().prop_map(|body| Frame::Push { body }),
+        a2s_changed().prop_map(|body| Frame::Push { body }),
         (any::<u64>(), prop::collection::vec(entry(), 0..4)).prop_map(|(s, entries)| {
             Frame::Push {
                 body: Push::Tail {
@@ -255,6 +310,49 @@ fn unknown_push_and_enum_values_parse_as_unknown() {
     assert_eq!(state, ServiceState::Unknown);
     let error: ControlError = serde_json::from_str(r#"{"reason":"maintenance"}"#).unwrap();
     assert_eq!(error, ControlError::Unknown);
+    let step: OperationStep = serde_json::from_str(r#"{"kind":"reboot_host"}"#).unwrap();
+    assert_eq!(step, OperationStep::Unknown);
+    let result: OperationResult = serde_json::from_str(r#"{"outcome":"partial"}"#).unwrap();
+    assert_eq!(result, OperationResult::Unknown);
+    let target: Target = serde_json::from_str(r#"{"kind":"host"}"#).unwrap();
+    assert_eq!(target, Target::Unknown);
+}
+
+#[test]
+fn a2s_info_without_mission_still_parses() {
+    let json = r#"{"name":"n","map":"","players":0,"max_players":64}"#;
+    let info: A2sInfo = serde_json::from_str(json).unwrap();
+    assert_eq!(info.mission, "");
+}
+
+#[test]
+fn operation_finished_wire_shape_is_pinned() {
+    let push = Push::OperationFinished {
+        action: OperationAction::RestartInstance,
+        target: Target::Instance {
+            instance: InstanceId::try_from("tss-combat").unwrap(),
+        },
+        actor: Actor {
+            account_id: AccountId::try_from("u").unwrap(),
+            display_name: DisplayName::try_from("d").unwrap(),
+        },
+        result: OperationResult::Failed {
+            step: OperationStep::CheckPort { port: 2330 },
+            error: ControlError::PortInUse { port: 2330 },
+        },
+    };
+    assert_eq!(
+        serde_json::to_string(&push).unwrap(),
+        r#"{"kind":"operation_finished","action":"restart_instance","target":{"kind":"instance","instance":"tss-combat"},"actor":{"account_id":"u","display_name":"d"},"result":{"outcome":"failed","step":{"kind":"check_port","port":2330},"error":{"reason":"port_in_use","port":2330}}}"#
+    );
+}
+
+#[test]
+fn current_version_is_1_1() {
+    assert_eq!(
+        ProtocolVersion::CURRENT,
+        ProtocolVersion { major: 1, minor: 1 }
+    );
 }
 
 #[test]

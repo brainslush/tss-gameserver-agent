@@ -1,4 +1,5 @@
 //! The built binary's command line.
+#![allow(clippy::unwrap_used, reason = "tests")]
 
 use std::process::Command;
 
@@ -40,8 +41,7 @@ fn keygen_prints_public_line_once() {
 fn run_refuses_a_readable_key() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
-    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/config");
-    std::fs::copy(fixtures.join("agent.toml"), dir.path().join("agent.toml")).unwrap();
+    copy_config(dir.path(), "http://localhost:8080");
     let keygen = agent()
         .arg("--config-dir")
         .arg(dir.path())
@@ -55,10 +55,74 @@ fn run_refuses_a_readable_key() {
     let run = agent()
         .arg("--config-dir")
         .arg(dir.path())
-        .arg("run")
+        .args(["run", "--mock"])
         .output()
         .unwrap();
     assert!(!run.status.success());
     let stderr = String::from_utf8(run.stderr).unwrap();
     assert!(stderr.contains(&key.display().to_string()), "{stderr}");
+}
+
+/// Copies the fixture config into `dir`, with `site_url` replaced.
+fn copy_config(dir: &std::path::Path, site_url: &str) {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/config");
+    let agent = std::fs::read_to_string(fixtures.join("agent.toml"))
+        .unwrap()
+        .replace("https://tactical-stealth-squad.de", site_url);
+    std::fs::write(dir.join("agent.toml"), agent).unwrap();
+    std::fs::copy(
+        fixtures.join("discovered.toml"),
+        dir.join("discovered.toml"),
+    )
+    .unwrap();
+}
+
+fn keygen(dir: &std::path::Path) {
+    let out = agent()
+        .arg("--config-dir")
+        .arg(dir)
+        .arg("keygen")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
+fn mock_refuses_a_remote_site() {
+    let dir = tempfile::tempdir().unwrap();
+    copy_config(dir.path(), "https://tactical-stealth-squad.de");
+    keygen(dir.path());
+    let run = agent()
+        .arg("--config-dir")
+        .arg(dir.path())
+        .args(["run", "--mock"])
+        .output()
+        .unwrap();
+    assert!(!run.status.success());
+    let stderr = String::from_utf8(run.stderr).unwrap();
+    assert!(
+        stderr.contains("site_url must be on this machine"),
+        "{stderr}"
+    );
+}
+
+#[cfg(not(windows))]
+#[test]
+fn run_without_mock_on_linux_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    // A site that can never resolve: this test must not reach a real host.
+    copy_config(dir.path(), "https://example.invalid");
+    keygen(dir.path());
+    let run = agent()
+        .arg("--config-dir")
+        .arg(dir.path())
+        .arg("run")
+        .output()
+        .unwrap();
+    assert!(!run.status.success());
+    let stderr = String::from_utf8(run.stderr).unwrap();
+    assert!(
+        stderr.contains("agent run needs Windows; use --mock"),
+        "{stderr}"
+    );
 }

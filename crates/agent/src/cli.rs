@@ -1,19 +1,20 @@
 //! The command line.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
 use std::sync::Arc;
 
-use agent_core::config::Config;
-use tokio::sync::broadcast;
+use agent_core::config::{Config, SitePolicy};
+use agent_host::mock::MockHost;
+use agent_host::{Clock, HostBackend, SystemClock};
 
 use crate::backoff::Timings;
 use crate::conn::endpoint;
-use crate::dispatch::Unsupported;
 use crate::key::{AgentKey, KEY_FILE};
+use crate::runtime;
 use crate::session::{self, SessionSettings};
 
 /// The TSS game-server agent.
@@ -37,7 +38,12 @@ enum Command {
         force: bool,
     },
     /// Connect to tss-page and serve it, in the foreground.
-    Run,
+    Run {
+        /// Serve a fake host built from `fixtures/` (for developing tss-page). The site must
+        /// be on this machine.
+        #[arg(long)]
+        mock: bool,
+    },
 }
 
 /// Runs the command line and returns the process exit code.
@@ -65,25 +71,82 @@ fn run(cli: Cli) -> Result<(), String> {
             println!("{}", key.public_line());
             Ok(())
         }
-        Command::Run => run_agent(&dir),
+        Command::Run { mock } => run_agent(&dir, mock),
     }
 }
 
-fn run_agent(dir: &std::path::Path) -> Result<(), String> {
-    let config = Config::load(dir).map_err(|e| e.to_string())?;
+fn run_agent(dir: &Path, mock: bool) -> Result<(), String> {
+    let policy = if mock {
+        SitePolicy::LoopbackOnly
+    } else if cfg!(windows) {
+        SitePolicy::HttpsOnly
+    } else {
+        return Err("agent run needs Windows; use --mock".to_owned());
+    };
+    let config = Config::load_with(dir, policy).map_err(|e| e.to_string())?;
     let key = AgentKey::load(&dir.join(KEY_FILE)).map_err(|e| e.to_string())?;
     let tls = native_tls::TlsConnector::new().map_err(|e| format!("TLS setup: {e}"))?;
+    let build = env!("CARGO_PKG_VERSION").to_owned();
     let settings = SessionSettings {
         url: endpoint(config.site_url()),
         site_host: config.site_host().to_owned(),
         tls,
         timings: Timings::default(),
-        build: env!("CARGO_PKG_VERSION").to_owned(),
+        build: build.clone(),
     };
-    // Pushes come from the control and log handlers (#9, #12); nothing sends any yet.
-    let (pushes, _) = broadcast::channel(64);
     let runtime = tokio::runtime::Runtime::new().map_err(|e| format!("tokio runtime: {e}"))?;
-    match runtime.block_on(session::run(settings, key, Arc::new(Unsupported), pushes)) {}
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    runtime.block_on(async move {
+        if mock {
+            tracing::warn!("--mock: serving a fake host built from fixtures, not this machine");
+            let host = Arc::new(MockHost::new(Arc::clone(&clock))?);
+            serve(host, &config, dir, clock, build, settings, key).await
+        } else {
+            serve_host(&config, dir, clock, build, settings, key).await
+        }
+    })
+}
+
+#[cfg(windows)]
+async fn serve_host(
+    config: &Config,
+    dir: &Path,
+    clock: Arc<dyn Clock>,
+    build: String,
+    settings: SessionSettings,
+    key: AgentKey,
+) -> Result<(), String> {
+    let host = Arc::new(agent_host::WindowsHost::new());
+    serve(host, config, dir, clock, build, settings, key).await
+}
+
+#[cfg(not(windows))]
+#[allow(clippy::unused_async, reason = "mirrors the Windows version")]
+async fn serve_host(
+    _: &Config,
+    _: &Path,
+    _: Arc<dyn Clock>,
+    _: String,
+    _: SessionSettings,
+    _: AgentKey,
+) -> Result<(), String> {
+    Err("agent run needs Windows; use --mock".to_owned())
+}
+
+async fn serve<H: HostBackend + 'static>(
+    host: Arc<H>,
+    config: &Config,
+    dir: &Path,
+    clock: Arc<dyn Clock>,
+    build: String,
+    settings: SessionSettings,
+    key: AgentKey,
+) -> Result<(), String>
+where
+    H::File: 'static,
+{
+    let (handler, pushes) = runtime::start(host, config, dir, clock, build).await?;
+    match session::run(settings, key, handler, pushes).await {}
 }
 
 fn config_dir(given: Option<PathBuf>) -> Result<PathBuf, String> {
