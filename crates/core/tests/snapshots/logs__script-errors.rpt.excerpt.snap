@@ -1,0 +1,286 @@
+---
+source: crates/core/tests/logs.rs
+expression: "parse(&fixture(name), anchor)"
+---
+[
+    Entry {
+        range: 0..28,
+        at: Some(
+            LocalSecs(
+                1796506262,
+            ),
+        ),
+        kind: Line,
+        text: "Starting mission:",
+        truncated: false,
+    },
+    Entry {
+        range: 28..69,
+        at: Some(
+            LocalSecs(
+                1796506262,
+            ),
+        ),
+        kind: Line,
+        text: " Mission file: error_generator",
+        truncated: false,
+    },
+    Entry {
+        range: 69..98,
+        at: Some(
+            LocalSecs(
+                1796506262,
+            ),
+        ),
+        kind: Line,
+        text: " Mission world: VR",
+        truncated: false,
+    },
+    Entry {
+        range: 98..188,
+        at: Some(
+            LocalSecs(
+                1796506262,
+            ),
+        ),
+        kind: Line,
+        text: " Mission directory: C:\\Users\\user\\Documents\\Arma 3\\missions\\error_generator.VR\\",
+        truncated: false,
+    },
+    Entry {
+        range: 188..512,
+        at: Some(
+            LocalSecs(
+                1796506295,
+            ),
+        ),
+        kind: ScriptError(
+            ScriptError {
+                expression: " = 1;\nif (_a == 1) then {\ndiag_log str (_undefinedThing + 1);\n};\n",
+                position: Some(
+                    "_undefinedThing + 1);\n};\n",
+                ),
+                message: "Undefined variable in expression: _undefinedthing",
+                file: Some(
+                    "C:\\Users\\user\\Documents\\Arma 3\\missions\\error_generator.VR\\e1_undefined.sqf",
+                ),
+                line: Some(
+                    4,
+                ),
+            },
+        ),
+        text: "Error in expression < = 1;\nif (_a == 1) then {\ndiag_log str (_undefinedThing + 1);\n};\n>\n  Error position: <_undefinedThing + 1);\n};\n>\n  Error Undefined variable in expression: _undefinedthing\nFile C:\\Users\\user\\Documents\\Arma 3\\missions\\error_generator.VR\\e1_undefined.sqf..., line 4",
+        truncated: false,
+    },
+    Entry {
+        range: 512..781,
+        at: Some(
+            LocalSecs(
+                1796506554,
+            ),
+        ),
+        kind: ScriptError(
+            ScriptError {
+                expression: "or.VR\\e4_syntax.sqf\"\n\nprivate _b = [1, 2;\ndiag_log str _b;\n",
+                position: Some(
+                    ";\ndiag_log str _b;\n",
+                ),
+                message: "Missing ]",
+                file: Some(
+                    "C:\\Users\\user\\Documents\\Arma 3\\missions\\error_generator.VR\\e4_syntax.sqf",
+                ),
+                line: Some(
+                    2,
+                ),
+            },
+        ),
+        text: "Error in expression <or.VR\\e4_syntax.sqf\"\n\nprivate _b = [1, 2;\ndiag_log str _b;\n>\n  Error position: <;\ndiag_log str _b;\n>\n  Error Missing ]\nFile C:\\Users\\user\\Documents\\Arma 3\\missions\\error_generator.VR\\e4_syntax.sqf..., line 2",
+        truncated: false,
+    },
+    Entry {
+        range: 781..1070,
+        at: Some(
+            LocalSecs(
+                1796506554,
+            ),
+        ),
+        kind: ScriptError(
+            ScriptError {
+                expression: "r_generator.VR\\e5_suspend.sqf\"\n\nisNil {\nsleep 0.1;\n};\n",
+                position: Some(
+                    "sleep 0.1;\n};\n",
+                ),
+                message: "Suspending not allowed in this context",
+                file: Some(
+                    "C:\\Users\\user\\Documents\\Arma 3\\missions\\error_generator.VR\\e5_suspend.sqf",
+                ),
+                line: Some(
+                    3,
+                ),
+            },
+        ),
+        text: "Error in expression <r_generator.VR\\e5_suspend.sqf\"\n\nisNil {\nsleep 0.1;\n};\n>\n  Error position: <sleep 0.1;\n};\n>\n  Error Suspending not allowed in this context\nFile C:\\Users\\user\\Documents\\Arma 3\\missions\\error_generator.VR\\e5_suspend.sqf..., line 3",
+        truncated: false,
+    },
+    Entry {
+        range: 1070..1353,
+        at: Some(
+            LocalSecs(
+                1796506554,
+            ),
+        ),
+        kind: ScriptError(
+            ScriptError {
+                expression: "or.VR\\e2_type.sqf\"\n\nprivate _s = \"text\" + 5;\ndiag_log _s;\n",
+                position: Some(
+                    "+ 5;\ndiag_log _s;\n",
+                ),
+                message: "Generic error in expression",
+                file: Some(
+                    "C:\\Users\\user\\Documents\\Arma 3\\missions\\error_generator.VR\\e2_type.sqf",
+                ),
+                line: Some(
+                    2,
+                ),
+            },
+        ),
+        text: "Error in expression <or.VR\\e2_type.sqf\"\n\nprivate _s = \"text\" + 5;\ndiag_log _s;\n>\n  Error position: <+ 5;\ndiag_log _s;\n>\n  Error Generic error in expression\nFile C:\\Users\\user\\Documents\\Arma 3\\missions\\error_generator.VR\\e2_type.sqf..., line 2",
+        truncated: false,
+    },
+    Entry {
+        range: 1353..1382,
+        at: Some(
+            LocalSecs(
+                1796506554,
+            ),
+        ),
+        kind: Line,
+        text: "\"[1,2,scalar NaN]\"",
+        truncated: false,
+    },
+    Entry {
+        range: 1382..1728,
+        at: Some(
+            LocalSecs(
+                1796506554,
+            ),
+        ),
+        kind: ScriptError(
+            ScriptError {
+                expression: "_multiline.sqf\"\n\nprivate _arr = [\n1,\n2,\n_missingVar + 3\n];\ndiag_log str _arr;\n",
+                position: Some(
+                    "_missingVar + 3\n];\ndiag_log str _arr;\n",
+                ),
+                message: "Undefined variable in expression: _missingvar",
+                file: Some(
+                    "C:\\Users\\user\\Documents\\Arma 3\\missions\\error_generator.VR\\e3_multiline.sqf",
+                ),
+                line: Some(
+                    5,
+                ),
+            },
+        ),
+        text: "Error in expression <_multiline.sqf\"\n\nprivate _arr = [\n1,\n2,\n_missingVar + 3\n];\ndiag_log str _arr;\n>\n  Error position: <_missingVar + 3\n];\ndiag_log str _arr;\n>\n  Error Undefined variable in expression: _missingvar\nFile C:\\Users\\user\\Documents\\Arma 3\\missions\\error_generator.VR\\e3_multiline.sqf..., line 5",
+        truncated: false,
+    },
+    Entry {
+        range: 1728..2015,
+        at: Some(
+            LocalSecs(
+                1796506554,
+            ),
+        ),
+        kind: ScriptError(
+            ScriptError {
+                expression: "ator.VR\\e6_fn.sqf\"\n\nparams [\"_n\"];\n_n * _notDefined\n",
+                position: Some(
+                    "_notDefined\n",
+                ),
+                message: "Undefined variable in expression: _notdefined",
+                file: Some(
+                    "C:\\Users\\user\\Documents\\Arma 3\\missions\\error_generator.VR\\e6_fn.sqf",
+                ),
+                line: Some(
+                    3,
+                ),
+            },
+        ),
+        text: "Error in expression <ator.VR\\e6_fn.sqf\"\n\nparams [\"_n\"];\n_n * _notDefined\n>\n  Error position: <_notDefined\n>\n  Error Undefined variable in expression: _notdefined\nFile C:\\Users\\user\\Documents\\Arma 3\\missions\\error_generator.VR\\e6_fn.sqf..., line 3",
+        truncated: false,
+    },
+    Entry {
+        range: 2015..2305,
+        at: Some(
+            LocalSecs(
+                1796506554,
+            ),
+        ),
+        kind: ScriptError(
+            ScriptError {
+                expression: "for \"_i\" from 1 to 50 do {\nprivate _r = _nope * _i;\n};\n",
+                position: Some(
+                    "_nope * _i;\n};\n",
+                ),
+                message: "Undefined variable in expression: _nope",
+                file: Some(
+                    "C:\\Users\\user\\Documents\\Arma 3\\missions\\error_generator.VR\\e7_storm.sqf",
+                ),
+                line: Some(
+                    3,
+                ),
+            },
+        ),
+        text: "Error in expression <for \"_i\" from 1 to 50 do {\nprivate _r = _nope * _i;\n};\n>\n  Error position: <_nope * _i;\n};\n>\n  Error Undefined variable in expression: _nope\nFile C:\\Users\\user\\Documents\\Arma 3\\missions\\error_generator.VR\\e7_storm.sqf..., line 3",
+        truncated: false,
+    },
+    Entry {
+        range: 2305..2595,
+        at: Some(
+            LocalSecs(
+                1796506554,
+            ),
+        ),
+        kind: ScriptError(
+            ScriptError {
+                expression: "for \"_i\" from 1 to 50 do {\nprivate _r = _nope * _i;\n};\n",
+                position: Some(
+                    "_nope * _i;\n};\n",
+                ),
+                message: "Undefined variable in expression: _nope",
+                file: Some(
+                    "C:\\Users\\user\\Documents\\Arma 3\\missions\\error_generator.VR\\e7_storm.sqf",
+                ),
+                line: Some(
+                    3,
+                ),
+            },
+        ),
+        text: "Error in expression <for \"_i\" from 1 to 50 do {\nprivate _r = _nope * _i;\n};\n>\n  Error position: <_nope * _i;\n};\n>\n  Error Undefined variable in expression: _nope\nFile C:\\Users\\user\\Documents\\Arma 3\\missions\\error_generator.VR\\e7_storm.sqf..., line 3",
+        truncated: false,
+    },
+    Entry {
+        range: 2595..2883,
+        at: Some(
+            LocalSecs(
+                1796506554,
+            ),
+        ),
+        kind: ScriptError(
+            ScriptError {
+                expression: "for \"_i\" from 1 to 50 do {\nprivate _r = _nope * _i;\n};\n",
+                position: Some(
+                    "_nope * _i;\n};\n",
+                ),
+                message: "Undefined variable in expression: _nope",
+                file: Some(
+                    "C:\\Users\\user\\Documents\\Arma 3\\missions\\error_generator.VR\\e7_storm.sqf",
+                ),
+                line: Some(
+                    3,
+                ),
+            },
+        ),
+        text: "Error in expression <for \"_i\" from 1 to 50 do {\nprivate _r = _nope * _i;\n};\n>\n  Error position: <_nope * _i;\n};\n>\n  Error Undefined variable in expression: _nope\nFile C:\\Users\\user\\Documents\\Arma 3\\missions\\error_generator.VR\\e7_storm.sqf..., line 3",
+        truncated: false,
+    },
+]

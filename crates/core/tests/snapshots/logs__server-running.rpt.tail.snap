@@ -1,0 +1,138 @@
+---
+source: crates/core/tests/logs.rs
+expression: "parse(&fixture(name), anchor)"
+---
+[
+    Entry {
+        range: 0..68,
+        at: Some(
+            LocalSecs(
+                1796392056,
+            ),
+        ),
+        kind: Line,
+        text: "*** Start: Players Networking Diagnostics ***",
+        truncated: false,
+    },
+    Entry {
+        range: 68..168,
+        at: Some(
+            LocalSecs(
+                1796392056,
+            ),
+        ),
+        kind: Line,
+        text: "  headlessclient bandwidth=<16777216,16777216,16777216> ping=<0,0,0> desync=0",
+        truncated: false,
+    },
+    Entry {
+        range: 168..234,
+        at: Some(
+            LocalSecs(
+                1796392056,
+            ),
+        ),
+        kind: Line,
+        text: "*** End: Players Networking Diagnostics ***",
+        truncated: false,
+    },
+    Entry {
+        range: 234..302,
+        at: Some(
+            LocalSecs(
+                1796392116,
+            ),
+        ),
+        kind: Line,
+        text: "*** Start: Players Networking Diagnostics ***",
+        truncated: false,
+    },
+    Entry {
+        range: 302..402,
+        at: Some(
+            LocalSecs(
+                1796392116,
+            ),
+        ),
+        kind: Line,
+        text: "  headlessclient bandwidth=<16777216,16777216,16777216> ping=<0,0,0> desync=0",
+        truncated: false,
+    },
+    Entry {
+        range: 402..468,
+        at: Some(
+            LocalSecs(
+                1796392116,
+            ),
+        ),
+        kind: Line,
+        text: "*** End: Players Networking Diagnostics ***",
+        truncated: false,
+    },
+    Entry {
+        range: 468..536,
+        at: Some(
+            LocalSecs(
+                1796392176,
+            ),
+        ),
+        kind: Line,
+        text: "*** Start: Players Networking Diagnostics ***",
+        truncated: false,
+    },
+    Entry {
+        range: 536..636,
+        at: Some(
+            LocalSecs(
+                1796392176,
+            ),
+        ),
+        kind: Line,
+        text: "  headlessclient bandwidth=<16777216,16777216,16777216> ping=<0,0,0> desync=0",
+        truncated: false,
+    },
+    Entry {
+        range: 636..702,
+        at: Some(
+            LocalSecs(
+                1796392176,
+            ),
+        ),
+        kind: Line,
+        text: "*** End: Players Networking Diagnostics ***",
+        truncated: false,
+    },
+    Entry {
+        range: 702..770,
+        at: Some(
+            LocalSecs(
+                1796392236,
+            ),
+        ),
+        kind: Line,
+        text: "*** Start: Players Networking Diagnostics ***",
+        truncated: false,
+    },
+    Entry {
+        range: 770..870,
+        at: Some(
+            LocalSecs(
+                1796392236,
+            ),
+        ),
+        kind: Line,
+        text: "  headlessclient bandwidth=<16777216,16777216,16777216> ping=<0,0,0> desync=0",
+        truncated: false,
+    },
+    Entry {
+        range: 870..936,
+        at: Some(
+            LocalSecs(
+                1796392236,
+            ),
+        ),
+        kind: Line,
+        text: "*** End: Players Networking Diagnostics ***",
+        truncated: false,
+    },
+]

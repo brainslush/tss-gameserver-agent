@@ -296,6 +296,12 @@ impl MockHost {
         self.lock().files.append(file, bytes, now)
     }
 
+    /// Places a link or junction named `name` in `dir`: `list_dir` leaves it out and
+    /// `open_shared` refuses it, as on Windows.
+    pub fn add_link(&self, dir: &WinPath, name: &str) {
+        self.lock().files.add_link(dir, name);
+    }
+
     /// Deletes a file; readers that have it open keep reading it.
     ///
     /// # Errors

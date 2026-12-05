@@ -68,14 +68,17 @@ impl WinPath {
     ///
     /// # Errors
     /// `name` unchanged, when it is empty, `.` or `..`, or contains a separator (`\`, `/`),
-    /// a drive colon, a character Windows forbids in names (`<>"|?*`) or a control character: it must be one plain file or directory name.
+    /// a drive colon, a character Windows forbids in names (`<>"|?*`) or a control character,
+    /// or ends in `.` or a space (Windows strips those, so two spellings would reach one
+    /// file): it must be one plain file or directory name.
     pub fn join(&self, name: &str) -> Result<Self, String> {
         let plain = !name.is_empty()
             && name != "."
             && name != ".."
             && !name.contains(['\\', '/', ':'])
             && !name.contains(RESERVED)
-            && !name.chars().any(char::is_control);
+            && !name.chars().any(char::is_control)
+            && !name.ends_with(['.', ' ']);
         if !plain {
             return Err(name.to_owned());
         }
@@ -112,6 +115,14 @@ mod tests {
             p(r"C:\Games\Arma3").resolve(r"\Servers\x").unwrap(),
             p(r"C:\Servers\x")
         );
+    }
+
+    #[test]
+    fn join_rejects_trailing_dot_and_space() {
+        let dir = p(r"C:\Games");
+        assert!(dir.join("a.rpt.").is_err());
+        assert!(dir.join("a.rpt ").is_err());
+        assert!(dir.join("a.rpt").is_ok());
     }
 
     #[test]
@@ -181,7 +192,7 @@ mod tests {
     proptest! {
         #[test]
         fn join_then_parse_round_trips(name in "[A-Za-z0-9_ .-]{1,30}") {
-            prop_assume!(name != "." && name != "..");
+            prop_assume!(name != "." && name != ".." && !name.ends_with(['.', ' ']));
             let joined = WinPath::parse("C:\\Games").unwrap().join(&name).unwrap();
             prop_assert_eq!(WinPath::parse(joined.as_str()), Ok(joined));
         }

@@ -1,0 +1,30 @@
+# Console-evaluated script errors (no File line) from the owner's client RPTs:
+# arma3_x64_2026-11-30_16-26-50.rpt, contiguous records around its first blocks (the player name replaced by "Player1"),
+# then from arma3_x64_2026-12-04_10-46-47.rpt one whole block each with an empty message, "Missing ]" and
+# "2 elements provided, 3 expected" (with the record before it when that is not part of another block). Bytes otherwise exact.
+20:31:58 Setting invalid pitch 0.0000 for L Charlie 3-2:11 REMOTE
+20:32:08 Setting invalid pitch 0.0000 for L Charlie 3-2:12 REMOTE
+20:32:09 Error in expression <"R Alpha 1-3:2 (Player1)" assignCurator cur; cur addCuratorEditabl>
+20:32:09   Error position: <assignCurator cur; cur addCuratorEditabl>
+20:32:09   Error assigncurator: Type String, expected Object
+20:32:25 String STR_EVAL_MISSING_ARG not found
+20:32:25 Error in expression <allplayers #>
+20:32:25   Error position: <>
+20:32:25   Error 
+20:32:25 Error in expression <allplayers #>
+20:32:25   Error position: <>
+20:32:25   Error 
+20:32:25 String STR_EVAL_MISSING_ARG not found
+20:32:25 Error in expression <allplayers #>
+20:32:25   Error position: <>
+20:32:25   Error 
+12:12:37 String STR_EVAL_MISSING_ARG not found
+12:12:37 Error in expression <getpos>
+12:12:37   Error position: <>
+12:12:37   Error 
+12:12:56 Error in expression <nearestTerrainObjects [5>
+12:12:56   Error position: <>
+12:12:56   Error Missing ]
+12:13:05 Error in expression <nearestTerrainObjects [6317, 5035]>
+12:13:05   Error position: <nearestTerrainObjects [6317, 5035]>
+12:13:05   Error 2 elements provided, 3 expected

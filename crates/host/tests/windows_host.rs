@@ -207,3 +207,51 @@ fn utc_offset_is_whole_quarter_hours() {
     assert_eq!(offset % 900, 0, "{offset}");
     assert!(offset.abs() <= 14 * 3600, "{offset}");
 }
+
+/// A junction `dir\\j` pointing at `dir\\target`, made with `mklink /J` (no admin needed).
+fn junction(dir: &std::path::Path) -> std::path::PathBuf {
+    let target = dir.join("target");
+    fs::create_dir(&target).unwrap();
+    let j = dir.join("j.rpt");
+    let ok = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&j)
+        .arg(&target)
+        .output()
+        .unwrap()
+        .status
+        .success();
+    assert!(ok);
+    j
+}
+
+#[test]
+fn junctions_are_not_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.rpt"), b"abc").unwrap();
+    junction(dir.path());
+    let entries = WindowsHost::new().list_dir(&win(dir.path())).unwrap();
+    let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["a.rpt"]);
+}
+
+#[test]
+fn open_shared_refuses_a_junction() {
+    let dir = tempfile::tempdir().unwrap();
+    let j = junction(dir.path());
+    assert!(matches!(
+        WindowsHost::new().open_shared(&win(&j)),
+        Err(HostError::AccessDenied(_))
+    ));
+}
+
+#[test]
+fn list_dir_reports_creation_time() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.rpt"), b"abc").unwrap();
+    let entries = WindowsHost::new().list_dir(&win(dir.path())).unwrap();
+    let age = std::time::SystemTime::now()
+        .duration_since(entries[0].created)
+        .unwrap_or_default();
+    assert!(age < Duration::from_secs(60), "{age:?}");
+}

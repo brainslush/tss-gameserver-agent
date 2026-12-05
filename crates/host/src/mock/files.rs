@@ -1,6 +1,6 @@
 //! The mock's in-memory files, under the host's real Windows paths.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
@@ -21,12 +21,15 @@ struct File {
     name: String,
     data: Data,
     modified: SystemTime,
+    created: SystemTime,
 }
 
 #[derive(Debug, Default)]
 struct Dir {
     /// Keyed by the lower-cased name: Windows names ignore case.
     files: BTreeMap<String, File>,
+    /// Links and junctions, by lower-cased name: never listed, never opened.
+    links: BTreeSet<String>,
 }
 
 /// Every mock directory, keyed by its lower-cased path.
@@ -102,6 +105,7 @@ impl Files {
                 name: name.to_owned(),
                 data: Arc::clone(&data),
                 modified,
+                created: modified,
             },
         );
         data
@@ -132,11 +136,29 @@ impl Files {
                 name: f.name.clone(),
                 size: lock(&f.data).len() as u64,
                 modified: f.modified,
+                created: f.created,
             })
             .collect())
     }
 
+    /// Places a link (or junction) named `name` in `dir`.
+    pub fn add_link(&mut self, dir: &WinPath, name: &str) {
+        self.dirs
+            .entry(key(dir.as_str()))
+            .or_default()
+            .links
+            .insert(name.to_ascii_lowercase());
+    }
+
     pub fn open(&mut self, path: &WinPath) -> Result<Data, HostError> {
+        if let Some((dir, name)) = split(path)
+            && self
+                .dirs
+                .get(&dir)
+                .is_some_and(|d| d.links.contains(&name.to_ascii_lowercase()))
+        {
+            return Err(HostError::AccessDenied(path.to_string()));
+        }
         Ok(Arc::clone(&self.file(path)?.data))
     }
 

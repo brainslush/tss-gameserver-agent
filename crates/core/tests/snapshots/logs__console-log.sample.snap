@@ -1,0 +1,182 @@
+---
+source: crates/core/tests/logs.rs
+expression: "parse(&fixture(name), anchor)"
+---
+[
+    Entry {
+        range: 0..50,
+        at: Some(
+            LocalSecs(
+                1796401477,
+            ),
+        ),
+        kind: Line,
+        text: "Game Port: 2330, Steam Query Port: 2331",
+        truncated: false,
+    },
+    Entry {
+        range: 50..83,
+        at: Some(
+            LocalSecs(
+                1796401477,
+            ),
+        ),
+        kind: Line,
+        text: "Host identity created.",
+        truncated: false,
+    },
+    Entry {
+        range: 83..247,
+        at: Some(
+            LocalSecs(
+                1796401477,
+            ),
+        ),
+        kind: Line,
+        text: "Server load: FPS 19, memory used: 1619 MB, out: 0 Kbps, in: 0 Kbps, NG:0, G:0, BE-NG:0, BE-G:0, RQ:0, Players: 0 (L:0, R:0, B:0, G:0, D:0), JIP (T:0 Q:0)",
+        truncated: false,
+    },
+    Entry {
+        range: 247..289,
+        at: Some(
+            LocalSecs(
+                1796401692,
+            ),
+        ),
+        kind: Line,
+        text: "Player1 uses modified data file",
+        truncated: false,
+    },
+    Entry {
+        range: 289..326,
+        at: Some(
+            LocalSecs(
+                1796401692,
+            ),
+        ),
+        kind: Line,
+        text: "Player Player1 connecting.",
+        truncated: false,
+    },
+    Entry {
+        range: 326..385,
+        at: Some(
+            LocalSecs(
+                1796401693,
+            ),
+        ),
+        kind: Line,
+        text: "Player Player1 connected (id=76561190000000001).",
+        truncated: false,
+    },
+    Entry {
+        range: 385..482,
+        at: Some(
+            LocalSecs(
+                1796401746,
+            ),
+        ),
+        kind: Line,
+        text: "Admin logged in, player: Player1, playerUID: 76561190000000001, IP: 203.0.113.10:2304.",
+        truncated: false,
+    },
+    Entry {
+        range: 482..565,
+        at: Some(
+            LocalSecs(
+                1796401753,
+            ),
+        ),
+        kind: Line,
+        text: "Mission [TSS]_Co08_Contract_Golden_Snatch_v03.tem_anizay read from bank.",
+        truncated: false,
+    },
+    Entry {
+        range: 565..648,
+        at: Some(
+            LocalSecs(
+                1796401786,
+            ),
+        ),
+        kind: Line,
+        text: "Mission [TSS]_Co08_Contract_Golden_Snatch_v03.tem_anizay read from bank.",
+        truncated: false,
+    },
+    Entry {
+        range: 648..692,
+        at: Some(
+            LocalSecs(
+                1796401909,
+            ),
+        ),
+        kind: Line,
+        text: "Player headlessclient connecting.",
+        truncated: false,
+    },
+    Entry {
+        range: 692..747,
+        at: Some(
+            LocalSecs(
+                1796401909,
+            ),
+        ),
+        kind: Line,
+        text: "Player headlessclient connected (id=HC9920).",
+        truncated: false,
+    },
+    Entry {
+        range: 747..773,
+        at: Some(
+            LocalSecs(
+                1796401948,
+            ),
+        ),
+        kind: Line,
+        text: "Roles assigned.",
+        truncated: false,
+    },
+    Entry {
+        range: 773..803,
+        at: Some(
+            LocalSecs(
+                1796401948,
+            ),
+        ),
+        kind: Line,
+        text: "Reading mission ...",
+        truncated: false,
+    },
+    Entry {
+        range: 803..827,
+        at: Some(
+            LocalSecs(
+                1796401957,
+            ),
+        ),
+        kind: Line,
+        text: "Mission read.",
+        truncated: false,
+    },
+    Entry {
+        range: 827..851,
+        at: Some(
+            LocalSecs(
+                1796403074,
+            ),
+        ),
+        kind: Line,
+        text: "Game started.",
+        truncated: false,
+    },
+    Entry {
+        range: 851..1126,
+        at: Some(
+            LocalSecs(
+                1796409097,
+            ),
+        ),
+        kind: Line,
+        text: "Game finished.\nclass Session\n\n{\n\n\tmission=\"[TSS]_Co08_Contract_Golden_Snatch_v03\";\n\n\tisland=\"tem_anizay\";\n\n\tgameType=\"COOP\";\n\n\tduration=6023.6245;\n\n\tclass Player1\n\n\t{\n\n\t\tname=\"Player1\";\n\n\t\tkillsInfantry=24;\n\n\t\tkillsSoft=0;\n\n\t\tkillsArmor=0;\n",
+        truncated: false,
+    },
+]

@@ -64,6 +64,8 @@ pub struct DirEntry {
     pub name: String,
     pub size: u64,
     pub modified: SystemTime,
+    /// When the file was created: for a log, the start of its run.
+    pub created: SystemTime,
 }
 
 /// A game server's answer to an A2S info query.
@@ -211,14 +213,16 @@ pub trait HostBackend: Send + Sync {
     /// When the table can't be read.
     fn udp_port_in_use(&self, port: u16) -> Result<bool, HostError>;
 
-    /// The files in a directory (Windows: `FindFirstFileW`).
+    /// The plain files in a directory: no directories, no links or junctions (any reparse
+    /// point), so a link named like a log is never offered (Windows: `FindFirstFileW`).
     ///
     /// # Errors
     /// `NotFound`, `AccessDenied`, `Io`.
     fn list_dir(&self, dir: &WinPath) -> Result<Vec<DirEntry>, HostError>;
 
     /// Opens a file for reading without blocking its writer (Windows: `CreateFileW` with
-    /// `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`).
+    /// `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`). A link or junction is not
+    /// followed: opening one is `AccessDenied`, even if it appeared after the listing.
     ///
     /// # Errors
     /// `NotFound`, `AccessDenied`, `Io`.

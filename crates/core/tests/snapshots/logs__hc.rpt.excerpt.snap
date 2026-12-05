@@ -1,0 +1,134 @@
+---
+source: crates/core/tests/logs.rs
+expression: "parse(&fixture(name), anchor)"
+---
+[
+    Entry {
+        range: 0..866,
+        at: None,
+        kind: Header,
+        text: "=====================================================================\n== C:\\Games\\Arma3\\A3MasterTSS\\arma3server_x64.exe\n== \"C:\\Games\\Arma3\\A3MasterTSS\\arma3server_x64.exe\" -client -name=hc2 -par=Servers\\hc1\\mods.cfg -connect=127.0.0.1:2330 -password=*** -profiles=Servers\\hc2\n\nOriginal output filename: Arma3Retail_Server_x64\nExe timestamp: 2026/08/25 11:47:24\nCurrent time:  2026/12/04 00:36:57\n\nType: Public\nBuild: Stable\nVersion: 2.22.154045\n\nAllocator: C:\\Games\\Arma3\\A3MasterTSS\\Dll\\tbb4malloc_bi_x64.dll [2017.0.0.0] [2017.0.0.0]\nPhysMem: 128 GiB, VirtMem : 131072 GiB, AvailPhys : 102 GiB, AvailVirt : 131068 GiB, AvailPage : 119 GiB, PageSize : 4.0 KiB/2.0 MiB/HasLockMemory, CPUCount : 6\nCPU: Intel(R) Core(TM) i7-8700 CPU @ 3.20GHz\nOS: 10.0.17763 (3)\n=====================================================================\n\n...",
+        truncated: false,
+    },
+    Entry {
+        range: 866..1047,
+        at: Some(
+            LocalSecs(
+                1796344665,
+            ),
+        ),
+        kind: Line,
+        text: "Warning: looped for animation: a3\\anims_f_bootcamp\\data\\anim\\sdr\\cts\\acts_kore_talkingoverradio_loop.rtm differs (looped now 1)! MoveName: acts_kore_talkingoverradio_loop",
+        truncated: false,
+    },
+    Entry {
+        range: 1047..1103,
+        at: Some(
+            LocalSecs(
+                1796344666,
+            ),
+        ),
+        kind: Line,
+        text: "MovesType CfgMovesMaleSdr load time 1609.0 ms",
+        truncated: false,
+    },
+    Entry {
+        range: 1103..1170,
+        at: Some(
+            LocalSecs(
+                1796344666,
+            ),
+        ),
+        kind: Line,
+        text: "sessionID: 3a60c523cc11f7d7589504bbb85297e1b491888f\n...",
+        truncated: false,
+    },
+    Entry {
+        range: 1170..1347,
+        at: Some(
+            LocalSecs(
+                1796344665,
+            ),
+        ),
+        kind: Line,
+        text: "Warning: looped for animation: a3\\anims_f_epa\\data\\anim\\sdr\\cts\\custom\\a_in\\acts_listeningtoradioloop.rtm differs (looped now 1)! MoveName: acts_listeningtoradio_loop",
+        truncated: false,
+    },
+    Entry {
+        range: 1347..1528,
+        at: Some(
+            LocalSecs(
+                1796344665,
+            ),
+        ),
+        kind: Line,
+        text: "Warning: looped for animation: a3\\anims_f_bootcamp\\data\\anim\\sdr\\cts\\acts_kore_talkingoverradio_loop.rtm differs (looped now 1)! MoveName: acts_kore_talkingoverradio_loop",
+        truncated: false,
+    },
+    Entry {
+        range: 1528..1584,
+        at: Some(
+            LocalSecs(
+                1796344666,
+            ),
+        ),
+        kind: Line,
+        text: "MovesType CfgMovesMaleSdr load time 1609.0 ms",
+        truncated: false,
+    },
+    Entry {
+        range: 1584..1646,
+        at: Some(
+            LocalSecs(
+                1796344666,
+            ),
+        ),
+        kind: Line,
+        text: "sessionID: 3a60c523cc11f7d7589504bbb85297e1b491888f",
+        truncated: false,
+    },
+    Entry {
+        range: 1646..1762,
+        at: Some(
+            LocalSecs(
+                1796344701,
+            ),
+        ),
+        kind: Line,
+        text: "Deinitialized shape [Class: \"C_Soldier_VR_F\"; Shape: \"a3\\characters_f_bootcamp\\common\\vr_soldier_f.p3d\";]",
+        truncated: false,
+    },
+    Entry {
+        range: 1762..1873,
+        at: Some(
+            LocalSecs(
+                1796344701,
+            ),
+        ),
+        kind: Line,
+        text: "d:\\Bis\\Source\\Stable\\Futura\\lib\\Network\\networkServer.cpp ClearNetServer:NOT IMPLEMENTED - briefing!",
+        truncated: false,
+    },
+    Entry {
+        range: 1873..1910,
+        at: Some(
+            LocalSecs(
+                1796344703,
+            ),
+        ),
+        kind: Line,
+        text: "Memory should be free now.",
+        truncated: false,
+    },
+    Entry {
+        range: 1910..1946,
+        at: Some(
+            LocalSecs(
+                1796344703,
+            ),
+        ),
+        kind: Line,
+        text: "  22944 B not deallocated",
+        truncated: false,
+    },
+]

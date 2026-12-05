@@ -10,6 +10,7 @@ Real output from the production Windows host (2026-12-03/04), copied from the ha
 - `agent-host`'s mock compiles `scm/`, `config/` and `arma/` in (`include_str!`); renaming them breaks the build.
 - `a2s/arma-info-waiting.bin`: an A2S info reply captured from the TSS Combat Server on 2026-12-05 (127.0.0.1:2331, Arma 2.22.154045, no challenge asked, mission "Waiting"); `agent-host`'s A2S tests include it.
 - `tls/` is ours: a test-only CA and `localhost` certificate for the connection tests (see `tls/README.md`).
+- `arma/script-errors.rpt.excerpt` and `arma/console-errors.rpt.excerpt` come from the owner's own game client, not the host (2026-12-05): script errors from a test mission (`File …, line n` blocks, code with bare-LF line breaks) and from code typed into the debug console (no `File` line). The Windows user name became `user`, the player name `Player1`; the log parser's golden tests (#10) read them.
 
 ## Running the agent on the fixtures (`--mock`)
 

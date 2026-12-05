@@ -7,7 +7,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use agent_core::config::WinPath;
 use agent_host::mock::MockHost;
-use agent_host::{EventSink, HostBackend, HostError, HostEvent, ManualClock};
+use agent_host::{Clock, EventSink, HostBackend, HostError, HostEvent, ManualClock};
 use agent_protocol::ServiceId;
 
 const COMBAT: &str = "C:\\Games\\Arma3\\A3MasterTSS\\Servers\\CombatProfile";
@@ -269,4 +269,29 @@ fn delete_emits_file_removed() {
             name: name.into()
         }]
     );
+}
+
+#[test]
+fn links_are_not_listed_and_not_opened() {
+    let (_, host) = host();
+    let name = "arma3server_x64_2026-12-05_00-00-00.rpt";
+    host.add_link(&path(COMBAT), name);
+    let entries = host.list_dir(&path(COMBAT)).unwrap();
+    assert!(entries.iter().all(|e| e.name != name));
+    assert!(matches!(
+        host.open_shared(&path(&format!("{COMBAT}\\{name}"))),
+        Err(HostError::AccessDenied(_))
+    ));
+}
+
+#[test]
+fn listed_files_have_a_creation_time() {
+    let (clock, host) = restarted_server();
+    let entries = host.list_dir(&path(COMBAT)).unwrap();
+    // Files written after their creation (the running server's) are modified later.
+    for e in &entries {
+        assert!(e.created <= e.modified, "{}", e.name);
+    }
+    let new = entries.iter().find(|e| e.name == NEW_RPT).unwrap();
+    assert_eq!(new.created, clock.now());
 }
