@@ -15,9 +15,10 @@ pub mod sddl;
 pub mod service_sid;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub use windows::WindowsHost;
 
 /// The agent's Windows service name; its virtual account is `NT SERVICE\tss-gameserver-agent`.
 pub const SERVICE_NAME: &str = "tss-gameserver-agent";
-// Until Task 4 of #7 uses them on Windows too; then narrowed to `not(windows)`.
-#[allow(dead_code)]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod windows_rules;
