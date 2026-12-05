@@ -16,20 +16,20 @@ use windows_service::service::{
 };
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
-/// `target/<profile>/tss-test-service.exe`, beside this test's `deps/` directory.
+/// `target/<profile>/tss-test-service.exe`: the nearest folder above this test binary that
+/// holds it (test binaries sit in `deps/` or, with newer Cargo, `build/<crate>/<hash>/`).
 fn test_service_exe() -> PathBuf {
     let exe = std::env::current_exe().unwrap();
-    let path = exe
-        .parent()
-        .and_then(|deps| deps.parent())
-        .unwrap()
-        .join("tss-test-service.exe");
-    assert!(
-        path.exists(),
-        "build agent-test-service first: {} is missing",
-        path.display()
-    );
-    path
+    exe.ancestors()
+        .skip(1)
+        .map(|dir| dir.join("tss-test-service.exe"))
+        .find(|path| path.exists())
+        .unwrap_or_else(|| {
+            panic!(
+                "build agent-test-service first: no tss-test-service.exe above {}",
+                exe.display()
+            )
+        })
 }
 
 /// The installed test service; stopped and deleted on drop, also when the test fails.
