@@ -32,8 +32,9 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::System::Services::{
     CloseServiceHandle, ENUM_SERVICE_STATUS_PROCESSW, EnumServicesStatusExW, OpenSCManagerW,
-    SC_ENUM_PROCESS_INFO, SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE,
-    SERVICE_STATE_ALL, SERVICE_WIN32,
+    QueryServiceStatusEx, SC_ENUM_PROCESS_INFO, SC_HANDLE, SC_MANAGER_CONNECT,
+    SC_MANAGER_ENUMERATE_SERVICE, SC_STATUS_PROCESS_INFO, SERVICE_STATE_ALL,
+    SERVICE_STATUS_PROCESS, SERVICE_WIN32,
 };
 use windows_sys::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -184,7 +185,33 @@ pub(crate) struct RawService {
     pub name: String,
     /// `dwCurrentState`.
     pub state: u32,
-    pub pid: Option<u32>,
+    /// `dwProcessId`; 0 when the service has no process.
+    pub pid: u32,
+}
+
+/// A service's raw `dwCurrentState` and `dwProcessId`. `windows-service` reports the process
+/// only while running; this keeps it in the pending states too.
+pub(crate) fn query_service_status(
+    service: &windows_service::service::Service,
+) -> io::Result<(u32, u32)> {
+    // SAFETY: an all-zero `SERVICE_STATUS_PROCESS` is valid (integers only).
+    let mut status: SERVICE_STATUS_PROCESS = unsafe { std::mem::zeroed() };
+    let mut needed: u32 = 0;
+    // SAFETY: `Service` owns a valid handle for its lifetime; `status` is writable for the
+    // size passed.
+    let ok = unsafe {
+        QueryServiceStatusEx(
+            service.raw_handle(),
+            SC_STATUS_PROCESS_INFO,
+            (&raw mut status).cast(),
+            u32::try_from(size_of::<SERVICE_STATUS_PROCESS>()).unwrap_or(u32::MAX),
+            &raw mut needed,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((status.dwCurrentState, status.dwProcessId))
 }
 
 /// Every Win32 service, with its state and process.
@@ -247,7 +274,7 @@ pub(crate) fn enum_services() -> io::Result<Vec<RawService>> {
                 // SAFETY: the API's service names are NUL-terminated strings in `buf`.
                 name: unsafe { from_wide_ptr(entry.lpServiceName) },
                 state: status.dwCurrentState,
-                pid: (status.dwProcessId != 0).then_some(status.dwProcessId),
+                pid: status.dwProcessId,
             });
         }
         if !more {

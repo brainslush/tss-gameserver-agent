@@ -155,6 +155,9 @@ fn install_query_start_stop() {
     assert!(host.services().unwrap().iter().any(|s| s.name == id));
 
     host.stop(&id).unwrap();
+    // The test service stays stop-pending for 2 s; its process is still reported meanwhile.
+    let stopping = wait_for(&host, &id, ScmState::StopPending);
+    assert_eq!(stopping.pid, running.pid);
     let stopped = wait_for(&host, &id, ScmState::Stopped);
     assert_eq!(stopped.pid, None);
 

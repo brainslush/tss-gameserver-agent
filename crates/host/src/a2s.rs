@@ -110,7 +110,13 @@ impl StdUdp {
 
 impl UdpExchange for StdUdp {
     fn send(&mut self, data: &[u8]) -> io::Result<()> {
-        self.0.send(data).map(drop)
+        match self.0.send(data) {
+            Ok(_) => Ok(()),
+            // A port-unreachable from an earlier datagram can surface here; the next `recv`
+            // then times out, which is the answer: nothing listens.
+            Err(e) if unreachable(&e) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     fn recv(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<Option<usize>> {
@@ -120,16 +126,26 @@ impl UdpExchange for StdUdp {
         match self.0.recv(buf) {
             Ok(n) => Ok(Some(n)),
             Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
+                if unreachable(&e)
+                    || matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
             {
                 Ok(None)
             }
             Err(e) => Err(e),
         }
     }
+}
+
+/// Whether `e` is the ICMP port-unreachable a connected UDP socket reports when nothing
+/// listens (Linux: refused; Windows: `WSAECONNRESET`).
+fn unreachable(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset
+    )
 }
 
 /// Asks for the server's info, answering up to two challenges, within `total`.

@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use agent_core::config::WinPath;
 use agent_protocol::ServiceId;
 
-use crate::{GameProcess, HostError, ScmState, StartMode};
+use crate::{GameProcess, HostError, ScmState, ServiceStatus, StartMode};
 
 const ERROR_ACCESS_DENIED: i32 = 5;
 const ERROR_SERVICE_ALREADY_RUNNING: i32 = 1056;
@@ -22,7 +22,9 @@ pub(crate) const GAME_EXE: &str = "arma3server_x64.exe";
 /// 100 ns ticks from 1601-01-01 to 1970-01-01.
 const FILETIME_UNIX_EPOCH: u64 = 116_444_736_000_000_000;
 
-/// A service-manager error code as a `HostError`; `message` is kept for anything unmapped.
+/// A service-manager error code as a `HostError`. An unmapped code is reported by number
+/// (locale-neutral, and `windows-service` drops it from its own message); `message` is used
+/// only when there is no code.
 pub(crate) fn service_error(code: Option<i32>, service: &ServiceId, message: &str) -> HostError {
     match code {
         Some(ERROR_SERVICE_DOES_NOT_EXIST) => HostError::UnknownService(service.clone()),
@@ -31,7 +33,11 @@ pub(crate) fn service_error(code: Option<i32>, service: &ServiceId, message: &st
         Some(ERROR_SERVICE_NOT_ACTIVE) => HostError::NotActive,
         Some(ERROR_SERVICE_CANNOT_ACCEPT_CTRL) => HostError::CannotAcceptControl,
         Some(ERROR_ACCESS_DENIED) => HostError::AccessDenied(service.as_str().to_owned()),
-        _ => HostError::Io(message.to_owned()),
+        Some(code) => HostError::Io(format!(
+            "service `{}`: Windows error {code}",
+            service.as_str()
+        )),
+        None => HostError::Io(message.to_owned()),
     }
 }
 
@@ -52,6 +58,17 @@ pub(crate) fn start_mode(raw: u32) -> StartMode {
         0..=2 => StartMode::Auto,
         4 => StartMode::Disabled,
         _ => StartMode::Manual,
+    }
+}
+
+/// A service's status from the raw `dwCurrentState`, `dwProcessId` and `dwStartType`. The
+/// process is kept in every state it is non-zero, pending ones included (the game is still
+/// running while its service is stop-pending).
+pub(crate) fn service_status(state: u32, pid: u32, start_type: u32) -> ServiceStatus {
+    ServiceStatus {
+        state: scm_state(state),
+        start_mode: start_mode(start_type),
+        pid: (pid != 0).then_some(pid),
     }
 }
 
@@ -138,7 +155,10 @@ mod tests {
         assert_eq!(e(Some(1062)), HostError::NotActive);
         assert_eq!(e(Some(1061)), HostError::CannotAcceptControl);
         assert_eq!(e(Some(5)), HostError::AccessDenied("X".into()));
-        assert_eq!(e(Some(1234)), HostError::Io("msg".into()));
+        assert_eq!(
+            e(Some(1069)),
+            HostError::Io("service `X`: Windows error 1069".into())
+        );
         assert_eq!(e(None), HostError::Io("msg".into()));
     }
 
@@ -168,6 +188,20 @@ mod tests {
         for (raw, mode) in modes {
             assert_eq!(start_mode(raw), mode, "start type {raw}");
         }
+    }
+
+    #[test]
+    fn a_pending_service_keeps_its_process() {
+        assert_eq!(
+            service_status(3, 4000, 3),
+            ServiceStatus {
+                state: ScmState::StopPending,
+                start_mode: StartMode::Manual,
+                pid: Some(4000),
+            }
+        );
+        assert_eq!(service_status(2, 4000, 2).pid, Some(4000));
+        assert_eq!(service_status(1, 0, 4).pid, None);
     }
 
     #[test]

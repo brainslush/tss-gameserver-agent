@@ -159,3 +159,15 @@ fn a_silent_socket_gives_none_in_time() {
     assert_eq!(query_info(&mut udp, TIMEOUT).unwrap(), None);
     assert!(t0.elapsed() < Duration::from_millis(1500));
 }
+
+#[test]
+fn a_closed_port_gives_none() {
+    // Nothing listens: the host answers with ICMP port-unreachable, which a connected UDP
+    // socket reports as an error on the next call (Linux: refused, Windows: reset).
+    let port = UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let mut udp = StdUdp::connect(port).unwrap();
+    assert_eq!(query_info(&mut udp, TIMEOUT).unwrap(), None);
+}

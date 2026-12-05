@@ -1,5 +1,6 @@
-//! `tss-test-service`: a Windows service that reports Running when started and Stopped when
-//! told to stop, and does nothing else. `agent-host`'s admin-only SCM test installs it.
+//! `tss-test-service`: a Windows service that reports Running when started and, when told to
+//! stop, stop-pending for two seconds (like a game shutting down) and then stopped. Nothing
+//! else. `agent-host`'s admin-only SCM test installs it.
 
 use std::process::ExitCode;
 
@@ -27,6 +28,9 @@ mod service {
     use std::sync::mpsc;
     use std::time::Duration;
 
+    /// How long the service stays stop-pending, so the test can see its process meanwhile.
+    const STOP_PENDING: Duration = Duration::from_secs(2);
+
     use windows_service::service::{
         ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus,
         ServiceType,
@@ -49,13 +53,18 @@ mod service {
     }
 
     fn status(state: ServiceState, accept: ServiceControlAccept) -> ServiceStatus {
+        let pending = state == ServiceState::StopPending;
         ServiceStatus {
             service_type: ServiceType::OWN_PROCESS,
             current_state: state,
             controls_accepted: accept,
             exit_code: ServiceExitCode::Win32(0),
-            checkpoint: 0,
-            wait_hint: Duration::ZERO,
+            checkpoint: u32::from(pending),
+            wait_hint: if pending {
+                STOP_PENDING * 3
+            } else {
+                Duration::ZERO
+            },
             process_id: None,
         }
     }
@@ -74,6 +83,11 @@ mod service {
         let handle = service_control_handler::register(name, handler)?;
         handle.set_service_status(status(ServiceState::Running, ServiceControlAccept::STOP))?;
         let _ = stop_rx.recv();
+        handle.set_service_status(status(
+            ServiceState::StopPending,
+            ServiceControlAccept::empty(),
+        ))?;
+        std::thread::sleep(STOP_PENDING);
         handle.set_service_status(status(ServiceState::Stopped, ServiceControlAccept::empty()))
     }
 }
