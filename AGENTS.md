@@ -9,6 +9,7 @@ A Windows service that controls the TSS Arma servers and serves their logs to ts
 | `agent-core` (`crates/core`) | config and allowlist, command-line tokenizer, log-path inference, control rules and state model, log parsing, pattern engine, search; pure and platform-independent |
 | `agent-host` (`crates/host`) | the host backend port (`HostBackend`) with the real Windows implementation and `mock::MockHost`, which compiles `fixtures/` in and runs on a clock (`ManualClock` in tests) |
 | `agent` (`crates/agent`) | the `tss-gameserver-agent` binary: Windows service, WebSocket client, subcommands |
+| `agent-test-service` (`crates/test-service`) | `tss-test-service`, a Windows service that only answers start and stop; the dummy for `agent-host`'s admin-only SCM test |
 | `xtask` | repository tooling: `arch-check` |
 
 Packages are named `agent-*` because a package named `core` would shadow Rust's `core` crate.
@@ -20,6 +21,7 @@ Packages are named `agent-*` because a package named `core` would shadow Rust's 
 | agent-core | agent-protocol |
 | agent-host | agent-core, agent-protocol |
 | agent | agent-protocol, agent-core, agent-host |
+| agent-test-service | — |
 | xtask | — |
 
 Normal and build dependencies are checked; dev-dependencies are exempt. Adding a workspace crate requires adding it to the table in `xtask/src/arch.rs` and here.

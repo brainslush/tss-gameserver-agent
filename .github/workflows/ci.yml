@@ -46,3 +46,6 @@ jobs:
           tool: cargo-nextest
       - run: cargo build --workspace --locked
       - run: cargo nextest run --workspace --locked --no-tests=pass
+      - run: cargo build -p agent-test-service --locked
+      # Admin-only tests (the runner is elevated): install a dummy service, query, start, stop.
+      - run: cargo nextest run -p agent-host --test windows_scm --locked --run-ignored all

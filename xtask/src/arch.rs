@@ -32,11 +32,12 @@ impl fmt::Display for Violation {
 }
 
 /// Allowed workspace dependencies per crate.
-const ALLOWED: [(&str, &[&str]); 5] = [
+const ALLOWED: [(&str, &[&str]); 6] = [
     ("agent-protocol", &[]),
     ("agent-core", &["agent-protocol"]),
     ("agent-host", &["agent-core", "agent-protocol"]),
     ("agent", &["agent-protocol", "agent-core", "agent-host"]),
+    ("agent-test-service", &[]),
     ("xtask", &[]),
 ];
 
