@@ -265,6 +265,23 @@ impl MockHost {
         })))
     }
 
+    /// Adds a stopped, manual-start service that isn't a game (no role), e.g. the agent's own.
+    pub fn add_service(&self, name: ServiceId, path_name: &str) {
+        self.lock().services.push(services::Service {
+            name,
+            path_name: path_name.to_owned(),
+            start_mode: StartMode::Manual,
+            state: ScmState::Stopped,
+            pid: None,
+            game: None,
+            started_at: None,
+            stop_requested_at: None,
+            role: None,
+            live: None,
+            start_behavior: StartBehavior::Normal,
+        });
+    }
+
     /// From now on, `port` reads as bound by some other process.
     pub fn bind_foreign_udp(&self, port: u16) {
         self.lock().foreign_udp.insert(port);

@@ -43,6 +43,7 @@ Parse every input once at the boundary into a domain type with private fields an
 - Run cargo only through `mise run ...` or `mise exec -- ...`; the toolchain is pinned in `mise.toml` and `rust-toolchain.toml`.
 - CI also builds and tests on `windows-latest`; Windows-only tests are `#[cfg(windows)]`.
 - Git hooks run through `hk` (fmt and clippy before commit). Do not bypass them.
+- On the host, `agent discover` runs from an elevated prompt; run `agent discover --dry-run` first and read what it would change.
 - Commits: short imperative subject, then a blank line and the trailer `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>` when an agent wrote the change. Never push unless asked.
 - Lints (workspace-wide, also for `xtask`): `clippy::pedantic` warn, `unwrap_used` and `expect_used` denied outside tests.
 - We follow the [Microsoft Pragmatic Rust Guidelines](https://microsoft.github.io/rust-guidelines), applied as in tss-page's `AGENTS.md`.

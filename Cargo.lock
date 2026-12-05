@@ -16,6 +16,7 @@ dependencies = [
  "getrandom",
  "native-tls",
  "proptest",
+ "regex",
  "serde_json",
  "tempfile",
  "tokio",

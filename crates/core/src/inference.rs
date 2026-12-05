@@ -148,7 +148,9 @@ pub fn infer(service: &FireDaemonService, reader: &Reader<'_>) -> Result<Inferre
     let profiles_dir = resolve(
         base,
         "profiles",
-        args.value("profiles").ok_or(InferError::NoProfiles)?,
+        args.value("profiles")
+            .filter(|v| !v.is_empty())
+            .ok_or(InferError::NoProfiles)?,
     )?;
     let exe = service.executable.as_str();
     let exe = exe.rsplit('\\').next().unwrap_or(exe);

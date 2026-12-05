@@ -114,9 +114,10 @@ fn code_mask(code: &str) -> Option<u32> {
         "SD" => 0x1_0000,
         "WD" => 0x4_0000,
         "WO" => 0x8_0000,
-        "CC" => 0x1,
-        "DC" => 0x2,
-        "LC" => 0x4,
+        // `NR`/`NW`/`NX` are the mandatory-label rights (only in label ACEs).
+        "CC" | "NR" => 0x1,
+        "DC" | "NW" => 0x2,
+        "LC" | "NX" => 0x4,
         "SW" => 0x8,
         "RP" => 0x10,
         "WP" => 0x20,
@@ -134,10 +135,320 @@ fn code_mask(code: &str) -> Option<u32> {
     })
 }
 
+/// The ACE `agent discover` gives the agent's account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentAce {
+    /// On a service: query config and status, start, stop, interrogate (`0xb5`).
+    Service,
+    /// On a profiles folder: read and list, inherited by everything below (`0x120089`).
+    Folder,
+}
+
+impl AgentAce {
+    fn mask(self) -> u32 {
+        match self {
+            Self::Service => 0xB5,
+            Self::Folder => 0x12_0089,
+        }
+    }
+
+    fn flags(self) -> &'static str {
+        match self {
+            Self::Service => "",
+            Self::Folder => "OICI",
+        }
+    }
+
+    fn text(self, sid: &str) -> String {
+        format!("(A;{};{:#x};;;{sid})", self.flags(), self.mask())
+    }
+}
+
+/// What [`edit_dacl`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DaclEdit {
+    /// The new DACL (`D:…`), or `None` when nothing changes.
+    pub dacl: Option<String>,
+    /// The SID's explicit ACEs left alone (deny, object, callback, …), as written.
+    pub kept: Vec<String>,
+}
+
+/// Makes the explicit plain allow ACEs for `sid` in `dacl` (a `D:` part: flags, then ACEs)
+/// exactly `want`: none, or one of that kind. Every other ACE, the SID's deny, object and
+/// inherited ACEs included, and the DACL flags stay as they are. A new ACE goes before the
+/// first inherited one. SIDs compare ignoring case; rights by mask; flags as a set.
+///
+/// # Errors
+/// When `dacl` is not a `D:` part made only of balanced ACEs.
+pub fn edit_dacl(dacl: &str, sid: &str, want: Option<AgentAce>) -> Result<DaclEdit, String> {
+    let body = dacl.strip_prefix("D:").ok_or("not a DACL (no D:)")?;
+    let flags_end = body.find('(').unwrap_or(body.len());
+    let (flags, list) = body.split_at(flags_end);
+    let all = aces(list);
+    if all.iter().map(|a| a.len() + 2).sum::<usize>() != list.len() {
+        return Err("the DACL's ACEs are not balanced".to_owned());
+    }
+    let fields = |ace: &str| ace.split(';').map(str::to_owned).collect::<Vec<_>>();
+    let for_sid = |f: &[String]| f.get(5).is_some_and(|s| s.eq_ignore_ascii_case(sid));
+    let inherited = |f: &[String]| flag_set(f.get(1).map_or("", String::as_str)).contains("ID");
+    let mut kept = Vec::new();
+    let mut ours = Vec::new();
+    let mut rest: Vec<&str> = Vec::new();
+    for ace in &all {
+        let f = fields(ace);
+        if for_sid(&f) && !inherited(&f) {
+            if f[0] == "A" && f.len() == 6 {
+                ours.push(f);
+                continue;
+            }
+            kept.push(format!("({ace})"));
+        }
+        rest.push(ace);
+    }
+    let unchanged = match want {
+        None => ours.is_empty(),
+        Some(w) => {
+            matches!(&ours[..], [f] if f[3].is_empty() && f[4].is_empty()
+                && flag_set(&f[1]) == flag_set(w.flags())
+                && rights_mask(&f[2]) == Some(w.mask()))
+        }
+    };
+    if unchanged {
+        return Ok(DaclEdit { dacl: None, kept });
+    }
+    let mut out: Vec<String> = rest.iter().map(|a| format!("({a})")).collect();
+    if let Some(w) = want {
+        let at = rest
+            .iter()
+            .position(|a| inherited(&fields(a)))
+            .unwrap_or(rest.len());
+        out.insert(at, w.text(sid));
+    }
+    Ok(DaclEdit {
+        dacl: Some(format!("D:{flags}{}", out.concat())),
+        kept,
+    })
+}
+
+/// ACE flags (`OICIID`) as a set of two-letter codes.
+fn flag_set(flags: &str) -> std::collections::BTreeSet<&str> {
+    (0..flags.len() / 2)
+        .filter_map(|i| flags.get(i * 2..i * 2 + 2))
+        .collect()
+}
+
+/// An ACE's rights as a mask: hex, decimal, or two-letter codes; `None` if not understood.
+fn rights_mask(rights: &str) -> Option<u32> {
+    if let Some(hex) = rights
+        .strip_prefix("0x")
+        .or_else(|| rights.strip_prefix("0X"))
+    {
+        return u32::from_str_radix(hex, 16).ok();
+    }
+    if !rights.is_empty() && rights.bytes().all(|b| b.is_ascii_digit()) {
+        return rights.parse().ok();
+    }
+    if !rights.is_ascii() || !rights.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..rights.len())
+        .step_by(2)
+        .try_fold(0, |mask, i| Some(mask | code_mask(&rights[i..i + 2])?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    const SID: &str = "S-1-5-80-1-2-3-4-5";
+
+    fn edit(dacl: &str, want: Option<AgentAce>) -> DaclEdit {
+        edit_dacl(dacl, SID, want).unwrap()
+    }
+
+    #[test]
+    fn grant_is_added_after_explicit_aces() {
+        assert_eq!(
+            edit(
+                "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;RP;;;IU)",
+                Some(AgentAce::Service)
+            )
+            .dacl
+            .as_deref(),
+            Some("D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;RP;;;IU)(A;;0xb5;;;S-1-5-80-1-2-3-4-5)")
+        );
+    }
+
+    #[test]
+    fn folder_grant_goes_before_inherited() {
+        assert_eq!(
+            edit("D:AI(A;;FA;;;BA)(A;OICIID;FA;;;SY)", Some(AgentAce::Folder))
+                .dacl
+                .as_deref(),
+            Some("D:AI(A;;FA;;;BA)(A;OICI;0x120089;;;S-1-5-80-1-2-3-4-5)(A;OICIID;FA;;;SY)")
+        );
+    }
+
+    #[test]
+    fn letters_and_flag_order_are_still_ours() {
+        assert_eq!(
+            edit(
+                "D:(A;;CCLCRPWPLO;;;s-1-5-80-1-2-3-4-5)",
+                Some(AgentAce::Service)
+            ),
+            DaclEdit {
+                dacl: None,
+                kept: vec![]
+            }
+        );
+        assert_eq!(
+            edit("D:(A;CIOI;FR;;;S-1-5-80-1-2-3-4-5)", Some(AgentAce::Folder)),
+            DaclEdit {
+                dacl: None,
+                kept: vec![]
+            }
+        );
+    }
+
+    #[test]
+    fn wrong_mask_is_replaced() {
+        assert_eq!(
+            edit(
+                "D:(A;;0xff;;;S-1-5-80-1-2-3-4-5)(A;;FA;;;SY)",
+                Some(AgentAce::Service)
+            )
+            .dacl
+            .as_deref(),
+            Some("D:(A;;FA;;;SY)(A;;0xb5;;;S-1-5-80-1-2-3-4-5)")
+        );
+    }
+
+    #[test]
+    fn duplicates_collapse_to_one() {
+        assert_eq!(
+            edit(
+                "D:(A;;0xb5;;;S-1-5-80-1-2-3-4-5)(A;;0xb5;;;S-1-5-80-1-2-3-4-5)",
+                Some(AgentAce::Service)
+            )
+            .dacl
+            .as_deref(),
+            Some("D:(A;;0xb5;;;S-1-5-80-1-2-3-4-5)")
+        );
+    }
+
+    #[test]
+    fn revoke_removes_only_ours() {
+        assert_eq!(
+            edit(
+                "D:P(A;;FA;;;SY)(A;OICI;FR;;;S-1-5-80-1-2-3-4-5)(A;OICIID;FR;;;S-1-5-80-1-2-3-4-5)",
+                None
+            )
+            .dacl
+            .as_deref(),
+            Some("D:P(A;;FA;;;SY)(A;OICIID;FR;;;S-1-5-80-1-2-3-4-5)")
+        );
+        assert_eq!(
+            edit("D:(A;;FA;;;SY)", None),
+            DaclEdit {
+                dacl: None,
+                kept: vec![]
+            }
+        );
+    }
+
+    #[test]
+    fn deny_for_the_sid_is_kept_and_reported() {
+        assert_eq!(
+            edit(
+                "D:(D;;RP;;;S-1-5-80-1-2-3-4-5)(A;;FA;;;SY)",
+                Some(AgentAce::Service)
+            ),
+            DaclEdit {
+                dacl: Some(
+                    "D:(D;;RP;;;S-1-5-80-1-2-3-4-5)(A;;FA;;;SY)(A;;0xb5;;;S-1-5-80-1-2-3-4-5)"
+                        .into()
+                ),
+                kept: vec!["(D;;RP;;;S-1-5-80-1-2-3-4-5)".into()],
+            }
+        );
+    }
+
+    #[test]
+    fn object_ace_for_the_sid_is_kept() {
+        let ace = "(OA;;RP;bf967aba-0de6-11d0-a285-00aa003049e2;;S-1-5-80-1-2-3-4-5)";
+        assert_eq!(
+            edit(&format!("D:{ace}"), None),
+            DaclEdit {
+                dacl: None,
+                kept: vec![ace.into()]
+            }
+        );
+    }
+
+    #[test]
+    fn malformed_dacls_are_errors() {
+        assert!(edit_dacl("O:BA", SID, None).is_err());
+        assert!(edit_dacl("D:(A;;FA;;;SY", SID, None).is_err());
+        assert!(edit_dacl("D:(A;;FA;;;SY)x", SID, None).is_err());
+    }
+
+    fn ace() -> impl Strategy<Value = String> {
+        (
+            prop::sample::select(vec!["A", "D", "OA"]),
+            prop::sample::select(vec!["", "OICI", "ID", "CIOIID"]),
+            prop::sample::select(vec!["FA", "0xb5", "CCLCRPWPLO", "FR", "0x120089"]),
+            prop::sample::select(vec![SID, "SY", "BA", "S-1-5-80-9"]),
+        )
+            .prop_map(|(kind, flags, rights, sid)| {
+                let object = if kind == "OA" {
+                    "bf967aba-0de6-11d0-a285-00aa003049e2"
+                } else {
+                    ""
+                };
+                format!("({kind};{flags};{rights};{object};;{sid})")
+            })
+    }
+
+    fn dacl() -> impl Strategy<Value = String> {
+        (
+            prop::sample::select(vec!["", "P", "AI", "PAI"]),
+            prop::collection::vec(ace(), 0..8),
+        )
+            .prop_map(|(flags, aces)| format!("D:{flags}{}", aces.concat()))
+    }
+
+    fn want() -> impl Strategy<Value = Option<AgentAce>> {
+        prop::sample::select(vec![None, Some(AgentAce::Service), Some(AgentAce::Folder)])
+    }
+
+    fn foreign(dacl: &str) -> Vec<String> {
+        aces(&dacl[dacl.find('(').unwrap_or(dacl.len())..])
+            .into_iter()
+            .filter(|a| !a.to_ascii_uppercase().ends_with(SID))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    proptest! {
+        #[test]
+        fn edit_never_panics(text in ".{0,80}", want in want()) {
+            let _ = edit_dacl(&text, SID, want);
+        }
+
+        #[test]
+        fn edit_is_idempotent(dacl in dacl(), want in want()) {
+            let once = edit_dacl(&dacl, SID, want).unwrap();
+            let after = once.dacl.unwrap_or(dacl);
+            prop_assert_eq!(edit_dacl(&after, SID, want).unwrap().dacl, None);
+        }
+
+        #[test]
+        fn edit_keeps_foreign_aces(dacl in dacl(), want in want()) {
+            let out = edit_dacl(&dacl, SID, want).unwrap().dacl.unwrap_or_else(|| dacl.clone());
+            prop_assert_eq!(foreign(&out), foreign(&dacl));
+        }
+    }
 
     const OURS: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;S-1-5-80-1-2-3-4-5)";
     const ALLOWED: &[&str] = &["SY", "BA", "S-1-5-80-1-2-3-4-5"];

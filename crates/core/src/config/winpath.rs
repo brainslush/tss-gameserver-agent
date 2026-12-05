@@ -10,7 +10,8 @@ const RESERVED: [char; 6] = ['<', '>', '"', '|', '?', '*'];
 pub struct WinPath(String);
 
 impl WinPath {
-    /// Parses an absolute drive path.
+    /// Parses an absolute drive path. Doubled `\` and a trailing `\` (except at the root) are
+    /// dropped, so each path has one spelling.
     ///
     /// # Errors
     /// The input unchanged, when it is not an absolute `X:\…` path or has `.`/`..` components.
@@ -24,7 +25,9 @@ impl WinPath {
             && !s.contains(RESERVED)
             && !s.chars().any(char::is_control)
         {
-            Ok(Self(s.to_owned()))
+            // One spelling per path: no doubled `\`, no trailing `\` except at the root.
+            let parts: Vec<&str> = s[3..].split('\\').filter(|c| !c.is_empty()).collect();
+            Ok(Self(format!("{}{}", &s[..3], parts.join("\\"))))
         } else {
             Err(s.to_owned())
         }
@@ -36,17 +39,25 @@ impl WinPath {
     }
 
     /// `path` resolved against this directory, as Windows resolves a relative path against a
-    /// working directory: an absolute `X:\…` path stands alone, anything else is appended one
-    /// component at a time.
+    /// working directory: an absolute `X:\…` path stands alone, a rooted `\…` path starts at
+    /// this path's drive root, anything else is appended one component at a time.
     ///
     /// # Errors
-    /// `path` unchanged, when it is absolute but invalid, or has a `.`/`..` or otherwise
-    /// invalid component.
+    /// `path` unchanged, when it is empty, a UNC path (`\\host\share`), contains `/`, is
+    /// absolute but invalid, or has a `.`/`..` or otherwise invalid component.
     pub fn resolve(&self, path: &str) -> Result<Self, String> {
+        if path.is_empty() || path.contains('/') || path.starts_with(r"\\") {
+            return Err(path.to_owned());
+        }
         if path.as_bytes().get(1) == Some(&b':') {
             return Self::parse(path);
         }
-        let mut out = self.clone();
+        // `parse` guarantees an ASCII `X:\` prefix.
+        let mut out = if path.starts_with('\\') {
+            Self(self.0[..3].to_owned())
+        } else {
+            self.clone()
+        };
         for part in path.split('\\').filter(|p| !p.is_empty()) {
             out = out.join(part).map_err(|_| path.to_owned())?;
         }
@@ -90,6 +101,33 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    fn p(s: &str) -> WinPath {
+        WinPath::parse(s).unwrap()
+    }
+
+    #[test]
+    fn rooted_path_goes_to_the_drive_root() {
+        assert_eq!(
+            p(r"C:\Games\Arma3").resolve(r"\Servers\x").unwrap(),
+            p(r"C:\Servers\x")
+        );
+    }
+
+    #[test]
+    fn trailing_and_doubled_separators_are_dropped() {
+        assert_eq!(p(r"C:\a\\b\").as_str(), r"C:\a\b");
+        assert_eq!(p(r"C:\").as_str(), r"C:\");
+        assert_eq!(p(r"C:\\a").as_str(), r"C:\a");
+    }
+
+    #[test]
+    fn unc_slash_and_empty_are_errors() {
+        let base = p(r"C:\Games");
+        assert!(base.resolve(r"\\h\s\x").is_err());
+        assert!(base.resolve("a/b").is_err());
+        assert!(base.resolve("").is_err());
+    }
 
     proptest! {
         #[test]

@@ -22,19 +22,18 @@ pub struct ServerCfg {
     pub time_stamp_format: TimeStampFormat,
 }
 
-/// Reads `logfile` and `timeStampFormat` (`key = value;`, the value optionally quoted, `//`
-/// comments, keys in any case). The last assignment wins; lines it doesn't understand are
-/// skipped.
+/// Reads `logfile` and `timeStampFormat` (`key = value;` statements, several per line or one
+/// per line without `;`, the value optionally quoted, `//` and `/* */` comments outside quotes,
+/// keys in any case). The last assignment wins; statements it doesn't understand are skipped.
 #[must_use]
 pub fn parse(text: &str) -> ServerCfg {
     let mut cfg = ServerCfg::default();
-    for line in text.lines() {
-        let line = line.split("//").next().unwrap_or_default();
-        let Some((key, value)) = line.split_once('=') else {
+    for statement in statements(text) {
+        let Some((key, value)) = statement.split_once('=') else {
             continue;
         };
         let key = key.trim();
-        let value = value.trim().trim_end_matches(';').trim().trim_matches('"');
+        let value = value.trim().trim_matches('"');
         if key.eq_ignore_ascii_case("logfile") {
             cfg.logfile = (!value.is_empty()).then(|| value.to_owned());
         } else if key.eq_ignore_ascii_case("timeStampFormat") {
@@ -48,11 +47,75 @@ pub fn parse(text: &str) -> ServerCfg {
     cfg
 }
 
+/// The text split into statements at `;` and line ends outside double quotes, with comments
+/// outside quotes removed.
+fn statements(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if quoted {
+            current.push(c);
+            quoted = c != '"';
+            continue;
+        }
+        match c {
+            '"' => {
+                quoted = true;
+                current.push(c);
+            }
+            '/' if chars.peek() == Some(&'/') => while chars.next_if(|&n| n != '\n').is_some() {},
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut previous = '\0';
+                for n in chars.by_ref() {
+                    if previous == '*' && n == '/' {
+                        break;
+                    }
+                    previous = n;
+                }
+            }
+            ';' | '\n' => out.push(std::mem::take(&mut current)),
+            c => current.push(c),
+        }
+    }
+    out.push(current);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    #[test]
+    fn two_statements_on_one_line() {
+        let cfg = parse("logfile = \"a.log\"; timeStampFormat = \"full\";\n");
+        assert_eq!(cfg.logfile.as_deref(), Some("a.log"));
+        assert_eq!(cfg.time_stamp_format, TimeStampFormat::Full);
+    }
+
+    #[test]
+    fn slashes_inside_quotes_are_kept() {
+        assert_eq!(
+            parse("logfile = \"a//b.log\";").logfile.as_deref(),
+            Some("a//b.log")
+        );
+    }
+
+    #[test]
+    fn block_comments_are_skipped() {
+        for text in [
+            "/* timeStampFormat = \"full\"; */ logfile = \"x.log\";",
+            "/* timeStampFormat =\n \"full\"; */\nlogfile = \"x.log\";",
+        ] {
+            let cfg = parse(text);
+            assert_eq!(cfg.time_stamp_format, TimeStampFormat::Short, "{text}");
+            assert_eq!(cfg.logfile.as_deref(), Some("x.log"), "{text}");
+        }
+    }
 
     #[test]
     fn fixture_keys() {

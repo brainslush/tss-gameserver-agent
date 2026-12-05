@@ -68,12 +68,8 @@ impl Installed {
         let manager =
             ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).unwrap();
         let service = manager
-            .open_service(
-                &self.name,
-                ServiceAccess::QUERY_CONFIG | ServiceAccess::CHANGE_CONFIG,
-            )
+            .open_service(&self.name, ServiceAccess::CHANGE_CONFIG)
             .unwrap();
-        let config = service.query_config().unwrap();
         service
             .change_config(&ServiceInfo {
                 name: OsString::from(&self.name),
@@ -81,7 +77,9 @@ impl Installed {
                 service_type: ServiceType::OWN_PROCESS,
                 start_type: ServiceStartType::Disabled,
                 error_control: ServiceErrorControl::Normal,
-                executable_path: config.executable_path,
+                // The path as installed: the queried one comes back quoted, and would be
+                // quoted again.
+                executable_path: test_service_exe(),
                 launch_arguments: Vec::new(),
                 dependencies: Vec::new(),
                 account_name: None,

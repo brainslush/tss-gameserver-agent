@@ -44,6 +44,13 @@ enum Command {
         #[arg(long)]
         mock: bool,
     },
+    /// Find the allowlisted FireDaemon services, grant the agent's account what it needs on
+    /// them (and take back the rest) and write `discovered.toml`. Run elevated.
+    Discover {
+        /// Print what would change, and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 /// Runs the command line and returns the process exit code.
@@ -72,7 +79,41 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Command::Run { mock } => run_agent(&dir, mock),
+        Command::Discover { dry_run } => discover(&dir, dry_run),
     }
+}
+
+#[cfg(windows)]
+fn discover(dir: &Path, dry_run: bool) -> Result<(), String> {
+    use crate::discover::{Env, FireDaemonCli, run};
+    use agent_core::config::WinPath;
+
+    // Bytes, not UTF-8: Arma's files may be in the ANSI code page. Errors name no content.
+    let read = |p: &WinPath| {
+        std::fs::read(p.as_str())
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .map_err(|e| e.to_string())
+    };
+    let report = run(
+        &Env {
+            host: &agent_host::WindowsHost::new(),
+            security: &agent_host::WindowsSecurity,
+            firedaemon: &FireDaemonCli,
+            read: &read,
+            config_dir: dir,
+            now: std::time::SystemTime::now(),
+        },
+        dry_run,
+    );
+    for line in &report.lines {
+        println!("{line}");
+    }
+    report.result.map_err(|e| e.to_string())
+}
+
+#[cfg(not(windows))]
+fn discover(_: &Path, _: bool) -> Result<(), String> {
+    Err("agent discover needs Windows".to_owned())
 }
 
 fn run_agent(dir: &Path, mock: bool) -> Result<(), String> {

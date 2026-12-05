@@ -12,11 +12,13 @@ pub use port::{
 };
 pub mod private_file;
 pub mod sddl;
+mod security;
+pub use security::Security;
 pub mod service_sid;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::WindowsHost;
+pub use windows::{WindowsHost, WindowsSecurity};
 
 /// The agent's Windows service name; its virtual account is `NT SERVICE\tss-gameserver-agent`.
 pub const SERVICE_NAME: &str = "tss-gameserver-agent";

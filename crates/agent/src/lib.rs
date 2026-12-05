@@ -6,6 +6,7 @@ pub mod backoff;
 pub mod cli;
 pub mod conn;
 pub mod controller;
+pub mod discover;
 pub mod dispatch;
 pub mod handler;
 pub mod key;

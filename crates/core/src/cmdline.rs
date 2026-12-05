@@ -1,7 +1,8 @@
-//! Windows command-line splitting (`CommandLineToArgvW` rules) and its inverse.
+//! Windows command-line splitting (the MSVC runtime's rules) and its inverse.
 
-/// Splits the arguments of a Windows command line (without the program name), the way
-/// `CommandLineToArgvW` and the MSVC runtime do:
+/// Splits the arguments of a Windows command line (without the program name) with the rules
+/// of the MSVC runtime since 2008, which Arma's `argv` comes from. `CommandLineToArgvW` agrees
+/// except for `""` inside quotes, which it reads as the end of quoting:
 /// - space and tab separate arguments, except inside `"…"`;
 /// - `2n` backslashes before `"` give `n` backslashes, and the quote toggles quoting;
 /// - `2n+1` backslashes before `"` give `n` backslashes and a literal `"`;

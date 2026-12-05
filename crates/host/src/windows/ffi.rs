@@ -19,14 +19,17 @@ use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW,
     ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1,
-    SE_FILE_OBJECT,
+    SE_FILE_OBJECT, SetNamedSecurityInfoW,
 };
 use windows_sys::Win32::Security::{
-    DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-    SECURITY_ATTRIBUTES,
+    ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
+    GetTokenInformation, OBJECT_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
+    SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
+    CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_SHARE_DELETE,
     FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadDirectoryChangesW,
 };
@@ -37,14 +40,14 @@ use windows_sys::Win32::System::IO::{CancelIoEx, OVERLAPPED};
 use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::System::Services::{
     CloseServiceHandle, ENUM_SERVICE_STATUS_PROCESSW, EnumServicesStatusExW,
-    NotifyServiceStatusChangeW, OpenSCManagerW, QueryServiceStatusEx, SC_ENUM_PROCESS_INFO,
-    SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE, SC_STATUS_PROCESS_INFO,
-    SERVICE_NOTIFY_2W, SERVICE_NOTIFY_STATUS_CHANGE, SERVICE_STATE_ALL, SERVICE_STATUS_PROCESS,
-    SERVICE_WIN32,
+    NotifyServiceStatusChangeW, OpenSCManagerW, QueryServiceObjectSecurity, QueryServiceStatusEx,
+    SC_ENUM_PROCESS_INFO, SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE,
+    SC_STATUS_PROCESS_INFO, SERVICE_NOTIFY_2W, SERVICE_NOTIFY_STATUS_CHANGE, SERVICE_STATE_ALL,
+    SERVICE_STATUS_PROCESS, SERVICE_WIN32, SetServiceObjectSecurity,
 };
 use windows_sys::Win32::System::Threading::{
-    GetProcessTimes, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueueUserAPC,
-    SleepEx,
+    GetCurrentProcess, GetProcessTimes, INFINITE, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueueUserAPC, SleepEx,
 };
 use windows_sys::Win32::System::Time::{
     DYNAMIC_TIME_ZONE_INFORMATION, FileTimeToSystemTime, GetDynamicTimeZoneInformation,
@@ -73,25 +76,11 @@ fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
 /// Creates a new file (fails if it exists) whose security descriptor is `sddl` from the
 /// start, so no other account can open it in between.
 pub(crate) fn create_new_with_sddl(path: &Path, sddl: &str) -> io::Result<File> {
-    let sddl = wide(std::ffi::OsStr::new(sddl));
+    let descriptor = descriptor(sddl)?;
     let path = wide(path.as_os_str());
-    let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
-    // SAFETY: `sddl` is NUL-terminated; `descriptor` receives a `LocalAlloc`ed pointer.
-    let ok = unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.as_ptr(),
-            SDDL_REVISION_1,
-            &raw mut descriptor,
-            ptr::null_mut(),
-        )
-    };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let _descriptor = LocalGuard(descriptor);
     let attributes = SECURITY_ATTRIBUTES {
         nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(u32::MAX),
-        lpSecurityDescriptor: descriptor,
+        lpSecurityDescriptor: descriptor.0,
         bInheritHandle: 0,
     };
     // SAFETY: `path` is NUL-terminated; `attributes` and the descriptor outlive the call.
@@ -115,9 +104,17 @@ pub(crate) fn create_new_with_sddl(path: &Path, sddl: &str) -> io::Result<File> 
 
 /// The owner and DACL of `path` in SDDL form (`O:…D:…`).
 pub(crate) fn security_sddl(path: &Path) -> io::Result<String> {
+    named_sddl(path, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION)
+}
+
+/// The DACL of `path` in SDDL form (`D:…`, flags included). A missing path is `NotFound`.
+pub(crate) fn path_dacl(path: &Path) -> io::Result<String> {
+    named_sddl(path, DACL_SECURITY_INFORMATION)
+}
+
+fn named_sddl(path: &Path, parts: OBJECT_SECURITY_INFORMATION) -> io::Result<String> {
     let path = wide(path.as_os_str());
     let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
-    let parts = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
     // SAFETY: `path` is NUL-terminated; only the descriptor out-pointer is requested.
     let rc = unsafe {
         GetNamedSecurityInfoW(
@@ -132,11 +129,17 @@ pub(crate) fn security_sddl(path: &Path) -> io::Result<String> {
         )
     };
     if rc != ERROR_SUCCESS {
-        return Err(io::Error::from_raw_os_error(
-            i32::try_from(rc).unwrap_or(i32::MAX),
-        ));
+        return Err(win32_error(rc));
     }
     let _descriptor = LocalGuard(descriptor);
+    descriptor_sddl(descriptor, parts)
+}
+
+/// `descriptor`'s `parts` as SDDL.
+fn descriptor_sddl(
+    descriptor: PSECURITY_DESCRIPTOR,
+    parts: OBJECT_SECURITY_INFORMATION,
+) -> io::Result<String> {
     let mut text: *mut u16 = ptr::null_mut();
     let mut len: u32 = 0;
     // SAFETY: `descriptor` is valid; `text` receives a `LocalAlloc`ed string of `len` WCHARs.
@@ -158,6 +161,189 @@ pub(crate) fn security_sddl(path: &Path) -> io::Result<String> {
     Ok(String::from_utf16_lossy(units)
         .trim_end_matches('\0')
         .to_owned())
+}
+
+/// A self-relative security descriptor from SDDL, freed on drop.
+fn descriptor(sddl: &str) -> io::Result<LocalGuard> {
+    let sddl = wide(std::ffi::OsStr::new(sddl));
+    let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    // SAFETY: `sddl` is NUL-terminated; `descriptor` receives a `LocalAlloc`ed pointer.
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &raw mut descriptor,
+            ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(LocalGuard(descriptor))
+}
+
+/// Sets the explicit ACEs of `dacl` on `path`, protected or not as its `P` flag says; Windows
+/// drops the inherited ACEs given and recomputes them from the parent.
+pub(crate) fn set_path_dacl(path: &Path, dacl: &str) -> io::Result<()> {
+    let descriptor = descriptor(dacl)?;
+    let mut present = 0;
+    let mut defaulted = 0;
+    let mut acl: *mut ACL = ptr::null_mut();
+    // SAFETY: the descriptor is valid; `acl` points into it and is used while it lives.
+    let ok = unsafe {
+        GetSecurityDescriptorDacl(
+            descriptor.0,
+            &raw mut present,
+            &raw mut acl,
+            &raw mut defaulted,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if present == 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "no DACL"));
+    }
+    let mut control: u16 = 0;
+    let mut revision: u32 = 0;
+    // SAFETY: the descriptor is valid; both out-pointers are writable.
+    let ok =
+        unsafe { GetSecurityDescriptorControl(descriptor.0, &raw mut control, &raw mut revision) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let protection = if control & SE_DACL_PROTECTED == 0 {
+        UNPROTECTED_DACL_SECURITY_INFORMATION
+    } else {
+        PROTECTED_DACL_SECURITY_INFORMATION
+    };
+    let path = wide(path.as_os_str());
+    // SAFETY: `path` is NUL-terminated; `acl` lives inside `descriptor`, alive for the call.
+    let rc = unsafe {
+        SetNamedSecurityInfoW(
+            path.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | protection,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            acl,
+            ptr::null(),
+        )
+    };
+    if rc == ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(win32_error(rc))
+    }
+}
+
+/// The service's DACL as SDDL. The handle needs `READ_CONTROL`.
+pub(crate) fn service_dacl(service: &windows_service::service::Service) -> io::Result<String> {
+    let mut needed: u32 = 0;
+    // SAFETY: a zero-sized query only reports the size needed.
+    let ok = unsafe {
+        QueryServiceObjectSecurity(
+            service.raw_handle(),
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            0,
+            &raw mut needed,
+        )
+    };
+    if ok == 0 {
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() != Some(i32::try_from(ERROR_INSUFFICIENT_BUFFER).unwrap_or(0)) {
+            return Err(e);
+        }
+    }
+    // A `u64` buffer keeps the descriptor aligned.
+    let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
+    // SAFETY: `buf` holds at least `needed` bytes; the handle is valid for the call.
+    let ok = unsafe {
+        QueryServiceObjectSecurity(
+            service.raw_handle(),
+            DACL_SECURITY_INFORMATION,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &raw mut needed,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    descriptor_sddl(buf.as_mut_ptr().cast(), DACL_SECURITY_INFORMATION)
+}
+
+/// Replaces the service's DACL. The handle needs `WRITE_DAC`.
+pub(crate) fn set_service_dacl(
+    service: &windows_service::service::Service,
+    dacl: &str,
+) -> io::Result<()> {
+    let descriptor = descriptor(dacl)?;
+    // SAFETY: the handle and the descriptor are valid for the call.
+    let ok = unsafe {
+        SetServiceObjectSecurity(
+            service.raw_handle(),
+            DACL_SECURITY_INFORMATION,
+            descriptor.0,
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Creates a directory with `sddl` as its descriptor, or inheriting from its parent.
+pub(crate) fn create_dir(path: &Path, sddl: Option<&str>) -> io::Result<()> {
+    let descriptor = sddl.map(descriptor).transpose()?;
+    let attributes = descriptor.as_ref().map(|d| SECURITY_ATTRIBUTES {
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(u32::MAX),
+        lpSecurityDescriptor: d.0,
+        bInheritHandle: 0,
+    });
+    let path = wide(path.as_os_str());
+    // SAFETY: `path` is NUL-terminated; `attributes` and the descriptor outlive the call.
+    let ok = unsafe {
+        CreateDirectoryW(
+            path.as_ptr(),
+            attributes.as_ref().map_or(ptr::null(), ptr::from_ref),
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Whether this process's token is elevated.
+pub(crate) fn is_elevated() -> io::Result<bool> {
+    let mut token = ptr::null_mut();
+    // SAFETY: the pseudo handle needs no closing; `token` receives a handle we then own.
+    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `token` is a valid handle we own and nothing else closes.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut len: u32 = 0;
+    // SAFETY: `elevation` is writable for the size passed; the token is valid.
+    let ok = unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenElevation,
+            (&raw mut elevation).cast(),
+            u32::try_from(size_of::<TOKEN_ELEVATION>()).unwrap_or(u32::MAX),
+            &raw mut len,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(elevation.TokenIsElevated != 0)
 }
 
 fn win32_error(code: u32) -> io::Error {

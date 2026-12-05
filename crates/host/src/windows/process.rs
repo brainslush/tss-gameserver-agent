@@ -6,7 +6,9 @@ use std::time::SystemTime;
 use agent_protocol::ServiceId;
 
 use super::ffi;
-use crate::windows_rules::{filetime_to_system_time, game_process as combine, pick_game};
+use crate::windows_rules::{
+    filetime_to_system_time, game_process as combine, pick_game, registry_key,
+};
 use crate::{GameProcess, HostError};
 
 /// The wrapper's child `arma3server_x64.exe`, else FireDaemon's `RuntimeInfo` PID.
@@ -18,12 +20,9 @@ pub(super) fn game_process(
         return Ok(None);
     };
     let procs = ffi::process_snapshot().map_err(|e| HostError::Io(format!("process list: {e}")))?;
-    let key = format!(
-        r"SYSTEM\CurrentControlSet\Services\{}\RuntimeInfo\ProcessInfo",
-        service.as_str()
-    );
     // Only a fallback: an unreadable key is the same as none.
-    let registry = ffi::registry_dword(&key, "ProcessID").ok().flatten();
+    let registry =
+        registry_key(service).and_then(|key| ffi::registry_dword(&key, "ProcessID").ok().flatten());
     let pid = pick_game(&procs, wrapper, registry);
     let start = pid.map_or_else(|| Err(io::ErrorKind::NotFound.into()), start_time);
     Ok(combine(pid, start))

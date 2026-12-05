@@ -260,3 +260,60 @@ fn https_only_still_refuses_http_localhost() {
         vec![Problem::SiteNotHttps]
     );
 }
+
+const FIXTURE_AGENT: &str = include_str!("../../../fixtures/config/agent.toml");
+const FIXTURE_DISCOVERED: &str = include_str!("../../../fixtures/config/discovered.toml");
+
+#[test]
+fn agent_config_alone_loads_the_fixture() {
+    let a = agent_core::config::AgentConfig::parse(FIXTURE_AGENT).unwrap();
+    assert!(a.allowlist().permits("TSS-HC1"));
+    assert!(!a.allowlist().permits("ASG-HC1"));
+    assert!(
+        a.instances()
+            .contains_key(&agent_protocol::InstanceId::try_from("tss-combat").unwrap())
+    );
+    assert_eq!(a.text(), FIXTURE_AGENT);
+}
+
+#[test]
+fn agent_config_reports_its_own_problems() {
+    let text = FIXTURE_AGENT.replace("https://tactical-stealth-squad.de", "http://x");
+    assert_eq!(
+        agent_core::config::AgentConfig::parse(&text).unwrap_err(),
+        ConfigError::Invalid(vec![Problem::SiteNotHttps])
+    );
+}
+
+#[test]
+fn baseline_ignores_the_allowlist() {
+    let renamed = FIXTURE_DISCOVERED.replace("\"TSS-HC1\"", "\"ASG-HC9\"");
+    let d = agent_core::config::Discovered::baseline(&renamed).unwrap();
+    assert_eq!(d.services().len(), 3);
+    assert!(d.services().contains_key(&id("ASG-HC9")));
+    assert!(
+        problems(FIXTURE_AGENT, Some(&renamed))
+            .iter()
+            .any(|p| matches!(p, Problem::NotPermitted { .. }))
+    );
+}
+
+#[test]
+fn baseline_rejects_broken_syntax() {
+    assert!(matches!(
+        agent_core::config::Discovered::baseline("x = "),
+        Err(ConfigError::Toml { .. })
+    ));
+}
+
+#[test]
+fn fixture_round_trips() {
+    let d = agent_core::config::Discovered::baseline(FIXTURE_DISCOVERED).unwrap();
+    let text = d.to_toml();
+    assert!(text.starts_with("# Written by `agent discover`; do not edit.\n"));
+    let again = agent_core::config::Discovered::baseline(&text).unwrap();
+    assert_eq!(again.services(), d.services());
+    assert_eq!(again.generated_at(), d.generated_at());
+    // The agent loads what discover writes.
+    Config::parse(FIXTURE_AGENT, Some(&text)).unwrap();
+}

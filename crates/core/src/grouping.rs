@@ -33,6 +33,15 @@ pub enum GroupWarning {
     },
     /// A headless client connects to a port no server uses.
     NoServer { headless: ServiceId, port: u16 },
+    /// A headless client connects to a configured instance's server but isn't listed in it.
+    NotInInstance {
+        headless: ServiceId,
+        instance: InstanceId,
+        port: u16,
+    },
+    /// No instance id is free for a server: its name's id and the id with its port appended
+    /// are taken or too long.
+    NoInstanceId { server: ServiceId },
 }
 
 fn names(ids: &[ServiceId]) -> String {
@@ -60,6 +69,22 @@ impl fmt::Display for GroupWarning {
                 f,
                 "headless client `{}` connects to port {port}, which no server uses",
                 headless.as_str()
+            ),
+            Self::NotInInstance {
+                headless,
+                instance,
+                port,
+            } => write!(
+                f,
+                "headless client `{}` connects to port {port} of instance `{}` but isn't listed \
+                 in it; add it to agent.toml",
+                headless.as_str(),
+                instance.as_str()
+            ),
+            Self::NoInstanceId { server } => write!(
+                f,
+                "server `{}` got no instance id; add an `instances` entry to agent.toml",
+                server.as_str()
             ),
         }
     }
@@ -153,9 +178,21 @@ fn group_sides<'a>(
             },
         );
     }
+    // The game ports of the configured instances' servers, to name a headless client that
+    // connects to one but isn't listed.
+    let configured_server: BTreeMap<&ServiceId, &InstanceId> =
+        configured.iter().map(|(id, i)| (i.server(), id)).collect();
+    let mut configured_ports: BTreeMap<u16, InstanceId> = BTreeMap::new();
     let mut servers: BTreeMap<u16, Vec<ServiceId>> = BTreeMap::new();
     let mut headless: BTreeMap<u16, Vec<ServiceId>> = BTreeMap::new();
-    for (service, side) in services.filter(|(s, _)| !taken.contains(*s)) {
+    for (service, side) in services {
+        if taken.contains(service) {
+            if let (Side::Server { game_port }, Some(id)) = (&side, configured_server.get(service))
+            {
+                configured_ports.insert(*game_port, (*id).clone());
+            }
+            continue;
+        }
         match side {
             Side::Server { game_port } => {
                 servers.entry(game_port).or_default().push(service.clone());
@@ -169,18 +206,24 @@ fn group_sides<'a>(
     for (port, on_port) in servers {
         let hcs = headless.remove(&port).unwrap_or_default();
         if let [server] = &on_port[..] {
-            let mut id = slug(server.as_str());
-            if instances.keys().any(|k: &InstanceId| k.as_str() == id) {
-                id = format!("{id}-{port}");
-            }
-            if let Ok(id) = InstanceId::try_from(id) {
-                instances.insert(
-                    id,
-                    GroupedInstance {
-                        server: server.clone(),
-                        headless: hcs,
-                    },
-                );
+            let base = slug(server.as_str());
+            let free = [base.clone(), format!("{base}-{port}")]
+                .into_iter()
+                .filter_map(|id| InstanceId::try_from(id).ok())
+                .find(|id| !instances.contains_key(id));
+            match free {
+                Some(id) => {
+                    instances.insert(
+                        id,
+                        GroupedInstance {
+                            server: server.clone(),
+                            headless: hcs,
+                        },
+                    );
+                }
+                None => warnings.push(GroupWarning::NoInstanceId {
+                    server: server.clone(),
+                }),
             }
         } else {
             warnings.push(GroupWarning::SharedPort {
@@ -191,10 +234,14 @@ fn group_sides<'a>(
         }
     }
     for (port, hcs) in headless {
-        warnings.extend(
-            hcs.into_iter()
-                .map(|h| GroupWarning::NoServer { headless: h, port }),
-        );
+        warnings.extend(hcs.into_iter().map(|h| match configured_ports.get(&port) {
+            Some(instance) => GroupWarning::NotInInstance {
+                headless: h,
+                instance: instance.clone(),
+                port,
+            },
+            None => GroupWarning::NoServer { headless: h, port },
+        }));
     }
     Grouping {
         instances,

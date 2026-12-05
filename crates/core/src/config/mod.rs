@@ -177,6 +177,77 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 /// The checked config. Only [`Config::parse`] and [`Config::load`] create one.
+/// `agent.toml` alone, as `agent discover` reads it (`discovered.toml` is what it writes).
+#[derive(Clone, Debug)]
+pub struct AgentConfig {
+    config: Config,
+    text: String,
+}
+
+impl AgentConfig {
+    /// Reads `agent.toml` from `dir`.
+    ///
+    /// # Errors
+    /// As [`AgentConfig::parse`], or [`ConfigError::Io`].
+    pub fn load(dir: &Path) -> Result<Self, ConfigError> {
+        let file = dir.join(AGENT_FILE);
+        let text = std::fs::read_to_string(&file).map_err(|e| ConfigError::Io {
+            file,
+            message: e.to_string(),
+        })?;
+        Self::parse(&text)
+    }
+
+    /// Parses `agent.toml` with exactly the checks [`Config`] applies to that file.
+    ///
+    /// # Errors
+    /// [`ConfigError::Toml`] or [`ConfigError::Invalid`].
+    pub fn parse(text: &str) -> Result<Self, ConfigError> {
+        let config = Config::parse_with(text, None, SitePolicy::HttpsOnly)?;
+        Ok(Self {
+            config,
+            text: text.to_owned(),
+        })
+    }
+
+    #[must_use]
+    pub fn allowlist(&self) -> &Allowlist {
+        self.config.allowlist()
+    }
+
+    #[must_use]
+    pub fn instances(&self) -> &BTreeMap<InstanceId, Instance> {
+        self.config.instances()
+    }
+
+    /// The file as read, for checking a new `discovered.toml` against it.
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+}
+
+impl Discovered {
+    /// Reads a `discovered.toml` only as the record of what the last run granted: its syntax
+    /// and paths are checked, not the allowlist or the instances.
+    ///
+    /// # Errors
+    /// [`ConfigError::Toml`], or [`ConfigError::Invalid`] for unusable paths.
+    pub fn baseline(text: &str) -> Result<Self, ConfigError> {
+        let raw: RawDiscovered = toml::from_str(text).map_err(|e| ConfigError::Toml {
+            file: DISCOVERED_FILE,
+            message: e.to_string(),
+        })?;
+        let mut problems = Vec::new();
+        let discovered = convert_discovered(raw, &mut problems);
+        if problems.is_empty() {
+            Ok(discovered)
+        } else {
+            Err(ConfigError::Invalid(problems))
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     site_url: url::Url,

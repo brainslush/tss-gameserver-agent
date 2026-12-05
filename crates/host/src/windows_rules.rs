@@ -85,7 +85,8 @@ fn is_game(p: &ProcessEntry) -> bool {
 }
 
 /// The game under `wrapper`: its child `arma3server_x64.exe`, else FireDaemon's registry PID
-/// if that process exists and is the game (a stale PID may now belong to anything).
+/// if that process exists, is the game (a stale PID may now belong to anything) and isn't
+/// the child of another living process (another service's game).
 pub(crate) fn pick_game(
     procs: &[ProcessEntry],
     wrapper: u32,
@@ -96,9 +97,25 @@ pub(crate) fn pick_game(
         .find(|p| p.parent == wrapper && is_game(p))
         .or_else(|| {
             let pid = registry_pid?;
-            procs.iter().find(|p| p.pid == pid && is_game(p))
+            procs.iter().find(|p| {
+                p.pid == pid
+                    && is_game(p)
+                    && (p.parent == wrapper || !procs.iter().any(|q| q.pid == p.parent))
+            })
         })
         .map(|p| p.pid)
+}
+
+/// FireDaemon's `RuntimeInfo` key for `service`; `None` for a name that would leave the
+/// service's own key (`\` or `/`).
+pub(crate) fn registry_key(service: &ServiceId) -> Option<String> {
+    let name = service.as_str();
+    if name.contains(['\\', '/']) {
+        return None;
+    }
+    Some(format!(
+        r"SYSTEM\CurrentControlSet\Services\{name}\RuntimeInfo\ProcessInfo"
+    ))
 }
 
 /// The game process, with its start time when it could be read.
@@ -349,6 +366,36 @@ mod tests {
         let procs = [proc(16928, 7, "arma3server_x64.exe")];
         assert_eq!(pick_game(&procs, 100, Some(16928)), Some(16928));
         assert_eq!(pick_game(&procs, 100, None), None);
+    }
+
+    #[test]
+    fn registry_pid_of_another_wrappers_game_is_rejected() {
+        let procs = [
+            proc(10, 1, "FireDaemon.exe"),
+            proc(20, 1, "FireDaemon.exe"),
+            proc(30, 20, "arma3server_x64.exe"),
+        ];
+        assert_eq!(pick_game(&procs, 10, Some(30)), None);
+    }
+
+    #[test]
+    fn registry_pid_with_dead_parent_is_kept() {
+        let procs = [
+            proc(10, 1, "FireDaemon.exe"),
+            proc(30, 99, "arma3server_x64.exe"),
+        ];
+        assert_eq!(pick_game(&procs, 10, Some(30)), Some(30));
+    }
+
+    #[test]
+    fn registry_key_refuses_separators() {
+        let id = |s: &str| ServiceId::try_from(s).unwrap();
+        assert_eq!(registry_key(&id(r"a\b")), None);
+        assert_eq!(registry_key(&id("a/b")), None);
+        assert_eq!(
+            registry_key(&id("TSS-HC1")).as_deref(),
+            Some(r"SYSTEM\CurrentControlSet\Services\TSS-HC1\RuntimeInfo\ProcessInfo")
+        );
     }
 
     #[test]

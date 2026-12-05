@@ -388,3 +388,107 @@ fn connect_without_port_uses_the_port_argument() {
         }
     ));
 }
+
+#[test]
+fn from_inferred_maps_both_roles() {
+    use agent_core::config::{Discovered, DiscoveredService};
+    let files = files();
+    let expected = Discovered::baseline(&fixture("config/discovered.toml")).unwrap();
+    for (export, name) in [
+        (
+            "firedaemon/export-TSS_Combat_Server.xml",
+            "TSS Combat Server",
+        ),
+        ("firedaemon/export-TSS-HC1.xml", "TSS-HC1"),
+    ] {
+        let fd = firedaemon_xml::parse(&fixture(export)).unwrap();
+        let got = infer(&fd, &reader(&files)).unwrap();
+        assert_eq!(
+            &DiscoveredService::from_inferred(&got),
+            &expected.services()[&ServiceId::try_from(name).unwrap()]
+        );
+    }
+}
+
+/// Instances from an `agent.toml` `[instances]` body (allowlist `*`).
+fn configured(instances: &str) -> BTreeMap<InstanceId, agent_core::config::Instance> {
+    Config::parse(
+        &format!(
+            "site_url = \"https://x.de\"\n[allowlist]\nmatch = \"glob\"\ninclude = [\"*\"]\n{instances}"
+        ),
+        None,
+    )
+    .unwrap()
+    .instances()
+    .clone()
+}
+
+#[test]
+fn extra_hc_on_a_configured_port_says_so() {
+    let instances = configured(
+        "[instances.tss-combat]\nlabel = \"C\"\nserver = \"TSS Combat Server\"\nheadless = [\"TSS-HC1\", \"TSS-HC2\"]\n",
+    );
+    let grouping = group(
+        &[
+            server("TSS Combat Server", 2330),
+            hc("TSS-HC1", 2330),
+            hc("TSS-HC2", 2330),
+            hc("TSS-HC3", 2330),
+        ],
+        &instances,
+    );
+    assert_eq!(
+        grouping.warnings,
+        vec![GroupWarning::NotInInstance {
+            headless: sid("TSS-HC3"),
+            instance: iid("tss-combat"),
+            port: 2330
+        }]
+    );
+    assert_eq!(
+        grouping.instances[&iid("tss-combat")].headless,
+        vec![sid("TSS-HC1"), sid("TSS-HC2")]
+    );
+    assert!(grouping.warnings[0].to_string().contains("agent.toml"));
+}
+
+#[test]
+fn colliding_slug_is_reported() {
+    // A free fallback id is used, so nothing is dropped.
+    let instances = configured("[instances.a-2330]\nlabel = \"S\"\nserver = \"S1\"\n");
+    let grouping = group(&[server("A", 2330), server("a!", 2331)], &instances);
+    assert!(grouping.instances.contains_key(&iid("a")));
+    assert!(grouping.instances.contains_key(&iid("a-2331")));
+    assert_eq!(grouping.warnings, vec![]);
+    // Both the slug and the fallback are taken: reported, not dropped silently.
+    let instances = configured(
+        "[instances.x]\nlabel = \"1\"\nserver = \"S1\"\n[instances.x-2400]\nlabel = \"2\"\nserver = \"S2\"\n",
+    );
+    let grouping = group(&[server("X", 2400)], &instances);
+    assert_eq!(
+        grouping.warnings,
+        vec![GroupWarning::NoInstanceId { server: sid("X") }]
+    );
+    assert!(grouping.warnings[0].to_string().contains("agent.toml"));
+}
+
+#[test]
+fn too_long_slug_is_reported() {
+    let long = "a".repeat(256);
+    let instances = configured(&format!(
+        "[instances.{long}]\nlabel = \"L\"\nserver = \"S1\"\n"
+    ));
+    let grouping = group(&[server(&long, 2400)], &instances);
+    assert_eq!(
+        grouping.warnings,
+        vec![GroupWarning::NoInstanceId { server: sid(&long) }]
+    );
+}
+
+#[test]
+fn empty_profiles_is_no_profiles() {
+    assert_eq!(
+        infer_with("-profiles= -port=2302").unwrap_err(),
+        InferError::NoProfiles
+    );
+}

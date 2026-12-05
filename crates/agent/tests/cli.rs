@@ -126,3 +126,18 @@ fn run_without_mock_on_linux_says_so() {
         "{stderr}"
     );
 }
+
+#[cfg(not(windows))]
+#[test]
+fn discover_on_linux_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = agent()
+        .arg("--config-dir")
+        .arg(dir.path())
+        .arg("discover")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("agent discover needs Windows"), "{stderr}");
+}
