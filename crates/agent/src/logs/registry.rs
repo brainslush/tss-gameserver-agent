@@ -48,6 +48,7 @@ use agent_protocol::{
     SubscriptionId, TailEnd, UnixMillis,
 };
 use tokio::sync::{Semaphore, broadcast, watch};
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio::time::{MissedTickBehavior, interval};
 
@@ -560,14 +561,15 @@ where
     /// Lists every source, starts indexing the current files (servers first,
     /// [`STARTUP_BUILDS`] at a time; a request for a queued file starts its build at once)
     /// and starts the updater (on `config`'s follow interval) and the reaction to the
-    /// monitor's directory events.
+    /// monitor's directory events. Returns the registry and the updater's task, which ends
+    /// only when the registry is dropped or the task dies (a panic outside an update).
     pub async fn spawn(
         host: Arc<H>,
         topo: Arc<Topology>,
         config: &Config,
         monitor: &MonitorHandle,
         pushes: broadcast::Sender<Push>,
-    ) -> Arc<Self> {
+    ) -> (Arc<Self>, JoinHandle<()>) {
         // Subscribed before the first listing, so no change is missed.
         let events = monitor.dir_events();
         let registry = Arc::new_cyclic(|me| Self {
@@ -621,11 +623,11 @@ where
             });
         }
         tokio::spawn(Self::react(Arc::downgrade(&registry), events));
-        tokio::spawn(Self::follow(
+        let follow = tokio::spawn(Self::follow(
             Arc::downgrade(&registry),
             config.follow_interval(),
         ));
-        registry
+        (registry, follow)
     }
 
     /// The service's log files, both kinds, newest first; `current` marks the running game's

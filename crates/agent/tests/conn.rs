@@ -385,6 +385,47 @@ async fn shutdown_during_backoff_returns_promptly() {
 }
 
 #[tokio::test]
+async fn shutdown_during_the_wait_before_reconnecting_returns_promptly() {
+    // The server refuses the key, so the agent waits `refused_retry` (no jitter, unlike the
+    // backoff) in the same wait as the backoff. The connection's end shows the attempt is
+    // over: from then on only that wait can notice the shutdown.
+    let other = AgentKey::generate().unwrap().verifying_key();
+    let (tx, mut ended) = mpsc::unbounded_channel();
+    let server = TestServer::start(move |mut conn, _| {
+        let tx = tx.clone();
+        async move {
+            assert!(!conn.authenticate(&other, V1).await);
+            while conn.recv().await.is_some() {}
+            let _ = tx.send(());
+        }
+    })
+    .await;
+    let timings = Timings {
+        backoff_base: Duration::from_secs(60),
+        backoff_max: Duration::from_secs(60),
+        refused_retry: Duration::from_secs(60),
+        // Room for a slow TLS handshake: a timeout would take the jittered backoff instead.
+        handshake_timeout: Duration::from_secs(30),
+        ..TIMINGS
+    };
+    let mut agent = start_agent_with(
+        server.url(),
+        AgentKey::generate().unwrap(),
+        Unsupported,
+        timings,
+    );
+    tokio::time::timeout(LIMIT, ended.recv())
+        .await
+        .expect("the first connection did not end")
+        .unwrap();
+    assert!(
+        agent.stops_within(Duration::from_secs(1)).await,
+        "run kept waiting through shutdown"
+    );
+    assert_eq!(server.connections().len(), 1);
+}
+
+#[tokio::test]
 async fn peer_close_is_answered() {
     let key = AgentKey::generate().unwrap();
     let vk = key.verifying_key();

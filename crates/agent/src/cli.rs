@@ -15,7 +15,7 @@ use crate::backoff::Timings;
 use crate::conn::endpoint;
 use crate::key::{AgentKey, KEY_FILE};
 use crate::logging::{self, LogOutput};
-use crate::runtime;
+use crate::runtime::{self, RunError, Started};
 use crate::session::{self, SessionSettings};
 use crate::shutdown::Shutdown;
 
@@ -132,25 +132,47 @@ fn run_agent(dir: &Path, mock: bool) -> Result<(), String> {
     let _log = logging::init(LogOutput::Stderr, config.log_level())?;
     let key = AgentKey::load(&dir.join(KEY_FILE)).map_err(|e| e.to_string())?;
     let tls = native_tls::TlsConnector::new().map_err(|e| format!("TLS setup: {e}"))?;
-    let build = env!("CARGO_PKG_VERSION").to_owned();
     let settings = SessionSettings {
         url: endpoint(config.site_url()),
         site_host: config.site_host().to_owned(),
         tls,
         timings: Timings::default(),
-        build: build.clone(),
+        build: env!("CARGO_PKG_VERSION").to_owned(),
     };
     let runtime = tokio::runtime::Runtime::new().map_err(|e| format!("tokio runtime: {e}"))?;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    runtime.block_on(async move {
+    let served = runtime.block_on(async move {
+        let (trigger, shutdown) = Shutdown::new();
+        // The trigger lives in this task for the rest of the process: dropped unset, the
+        // signal would never fire.
+        tokio::spawn(async move {
+            match tokio::signal::ctrl_c().await {
+                Ok(()) => {
+                    tracing::info!("Ctrl+C: shutting down");
+                    trigger.trigger();
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "cannot listen for Ctrl+C");
+                    std::future::pending::<()>().await;
+                }
+            }
+        });
         if mock {
             tracing::warn!("--mock: serving a fake host built from fixtures, not this machine");
-            let host = Arc::new(MockHost::new(Arc::clone(&clock))?);
-            serve(host, &config, dir, clock, build, settings, key).await
+            let host = Arc::new(MockHost::new(Arc::clone(&clock)).map_err(RunError::Start)?);
+            serve(host, &config, dir, clock, settings, key, shutdown).await
         } else {
-            serve_host(&config, dir, clock, build, settings, key).await
+            serve_host(&config, dir, clock, settings, key, shutdown).await
         }
-    })
+    });
+    match served {
+        Ok(()) => Ok(()),
+        Err(RunError::TaskDied(died)) => {
+            tracing::error!(task = died.task, message = %died.message, "a supervised task died; exiting");
+            Err(died.to_string())
+        }
+        Err(e @ RunError::Start(_)) => Err(e.to_string()),
+    }
 }
 
 #[cfg(windows)]
@@ -158,12 +180,12 @@ async fn serve_host(
     config: &Config,
     dir: &Path,
     clock: Arc<dyn Clock>,
-    build: String,
     settings: SessionSettings,
     key: AgentKey,
-) -> Result<(), String> {
+    shutdown: Shutdown,
+) -> Result<(), RunError> {
     let host = Arc::new(agent_host::WindowsHost::new());
-    serve(host, config, dir, clock, build, settings, key).await
+    serve(host, config, dir, clock, settings, key, shutdown).await
 }
 
 #[cfg(not(windows))]
@@ -172,30 +194,44 @@ async fn serve_host(
     _: &Config,
     _: &Path,
     _: Arc<dyn Clock>,
-    _: String,
     _: SessionSettings,
     _: AgentKey,
-) -> Result<(), String> {
-    Err("agent run needs Windows; use --mock".to_owned())
+    _: Shutdown,
+) -> Result<(), RunError> {
+    Err(RunError::Start(
+        "agent run needs Windows; use --mock".to_owned(),
+    ))
 }
 
-async fn serve<H: HostBackend + 'static>(
+/// Starts the agent over `host` (see [`runtime::start`]) and serves tss-page until
+/// `shutdown` fires. Call inside a tokio runtime.
+///
+/// # Errors
+/// [`RunError::Start`] when the agent can't start; [`RunError::TaskDied`] as soon as the
+/// monitor or the log registry dies (nothing is restarted: the process should exit).
+pub async fn serve<H: HostBackend + 'static>(
     host: Arc<H>,
     config: &Config,
     dir: &Path,
     clock: Arc<dyn Clock>,
-    build: String,
     settings: SessionSettings,
     key: AgentKey,
-) -> Result<(), String>
+    shutdown: Shutdown,
+) -> Result<(), RunError>
 where
     H::File: 'static,
 {
-    let (handler, pushes) = runtime::start(host, config, dir, clock, build).await?;
-    // Never triggered: Ctrl+C is wired to it in a later change.
-    let (_trigger, shutdown) = Shutdown::new();
-    session::run(settings, key, handler, pushes, shutdown).await;
-    Ok(())
+    let Started {
+        handler,
+        pushes,
+        tasks,
+    } = runtime::start(host, config, dir, clock, settings.build.clone())
+        .await
+        .map_err(RunError::Start)?;
+    tokio::select! {
+        () = session::run(settings, key, handler, pushes, shutdown) => Ok(()),
+        died = tasks.died() => Err(RunError::TaskDied(died)),
+    }
 }
 
 fn config_dir(given: Option<PathBuf>) -> Result<PathBuf, String> {

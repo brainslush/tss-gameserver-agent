@@ -17,7 +17,7 @@ agent-protocol = { path = "../protocol" }
 agent-host = { path = "../host" }
 agent-core = { path = "../core" }
 tracing.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["signal"] }
 tokio-tungstenite.workspace = true
 native-tls.workspace = true
 futures-util.workspace = true
