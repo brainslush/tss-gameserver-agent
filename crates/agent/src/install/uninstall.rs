@@ -16,6 +16,9 @@ use crate::discover::acl;
 /// The running binary's new name when uninstall runs from the program dir.
 const OLD_BINARY: &str = "tss-gameserver-agent.exe.old";
 
+/// The agent's account, as `icacls` takes it.
+const ACCOUNT: &str = r"NT SERVICE\tss-gameserver-agent";
+
 /// Uninstalls the agent, in the steps of the design: elevation, stop, delete the service,
 /// remove the program dir; with `purge`, revoke every grant of the agent's account (service
 /// DACLs found by scanning, folders from `discovered.toml`) and, only if all succeed, delete
@@ -41,7 +44,6 @@ fn run<S: Security, P: ServiceSetup, H: HostBackend>(
     lines: &mut Vec<String>,
 ) -> Result<(), InstallError> {
     elevated(env.security, "uninstall", lines)?;
-    let would = if dry_run { "would " } else { "" };
 
     let installed = env
         .setup
@@ -49,7 +51,7 @@ fn run<S: Security, P: ServiceSetup, H: HostBackend>(
         .map_err(|e| format!("can't read service {SERVICE_NAME}: {e}"))
         .map_err(fail("stop"))?;
     if installed.is_none() {
-        lines.push(format!("{would}skip service {SERVICE_NAME}: not installed"));
+        lines.push(format!("skip service {SERVICE_NAME}: not installed"));
     } else if dry_run {
         lines.push(format!("would stop service {SERVICE_NAME}"));
         lines.push(format!("would delete service {SERVICE_NAME}"));
@@ -102,7 +104,7 @@ fn program_dir<S: Security, P: ServiceSetup>(
     let dir = env.program_dir;
     let would = if dry_run { "would " } else { "" };
     if !dir.exists() {
-        lines.push(format!("{would}skip {}: doesn't exist", dir.display()));
+        lines.push(format!("skip {}: doesn't exist", dir.display()));
         return Ok(());
     }
     let Some(running) = running_in(env.exe, dir) else {
@@ -174,25 +176,55 @@ fn remove(path: &Path) -> io::Result<()> {
     }
 }
 
+/// What `discovered.toml` gave.
+enum Baseline {
+    Read(Discovered),
+    Missing,
+    /// Present but unreadable or not understood: it must survive the purge.
+    Unreadable(String),
+}
+
+fn read_baseline(file: &Path) -> Baseline {
+    match std::fs::read_to_string(file) {
+        Ok(text) => match Discovered::baseline(&text) {
+            Ok(d) => Baseline::Read(d),
+            // The parser's message quotes the file; name no contents.
+            Err(_) => Baseline::Unreadable("not a valid discovered.toml".to_owned()),
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Baseline::Missing,
+        Err(e) => Baseline::Unreadable(e.to_string()),
+    }
+}
+
 /// Revokes every grant of the agent's account, then deletes the config dir if all were
-/// revoked. On a failure, prints what wasn't applied and keeps the config dir, so
-/// `discovered.toml` is there for a rerun.
+/// revoked. On a failure, or when `discovered.toml` is there but can't be read, prints
+/// what wasn't applied and keeps the config dir, so `discovered.toml` is there for a rerun.
 fn revoke_and_delete<S: Security, P: ServiceSetup, H: HostBackend>(
     env: &Env<'_, S, P>,
     host: &H,
     dry_run: bool,
     lines: &mut Vec<String>,
 ) -> Result<(), InstallError> {
-    let would = if dry_run { "would " } else { "" };
     let none = || Discovered::new(String::new(), BTreeMap::new());
-    let baseline = std::fs::read_to_string(env.config_dir.join(DISCOVERED_FILE))
-        .ok()
-        .and_then(|text| Discovered::baseline(&text).ok());
-    let baseline = baseline.unwrap_or_else(|| {
-        // Service grants are still found by scanning.
-        lines.push("discovered.toml missing or unreadable: folder permissions not checked".into());
-        none()
-    });
+    let file = env.config_dir.join(DISCOVERED_FILE);
+    // Service grants are found by scanning in every case.
+    let (baseline, unreadable) = match read_baseline(&file) {
+        Baseline::Read(d) => (d, false),
+        Baseline::Missing => {
+            lines.push(format!(
+                "discovered.toml missing: folder permissions not checked; find leftover \
+                 folder grants with `icacls <dir> /findsid \"{ACCOUNT}\" /t`"
+            ));
+            (none(), false)
+        }
+        Baseline::Unreadable(e) => {
+            lines.push(format!(
+                "{} can't be read ({e}): folder permissions not checked",
+                file.display()
+            ));
+            (none(), true)
+        }
+    };
     let services = host
         .services()
         .map_err(|e| format!("can't list the services: {e}"))
@@ -200,18 +232,23 @@ fn revoke_and_delete<S: Security, P: ServiceSetup, H: HostBackend>(
     let sid = service_sid(SERVICE_NAME);
     let plan =
         acl::plan(env.security, &sid, &none(), &baseline, &services).map_err(fail("revoke"))?;
-    lines.extend(plan.kept.iter().map(|l| format!("{would}{l}")));
+    lines.extend(plan.kept.iter().cloned());
     if !plan.unreadable.is_empty() {
         lines.push(format!(
-            "{would}skip {} services whose permissions can't be read (not revoked): {}",
+            "skip {} services whose permissions can't be read (not revoked): {}",
             plan.unreadable.len(),
             plan.unreadable.join(", ")
         ));
     }
     let config_dir = env.config_dir.display();
+    let kept_unreadable = format!("delete {config_dir} (kept: discovered.toml couldn't be read)");
     if dry_run {
         lines.extend(plan.changes.iter().map(|c| format!("would {}", c.line())));
-        lines.push(format!("would delete {config_dir}"));
+        if unreadable {
+            lines.push(format!("would not {kept_unreadable}"));
+        } else if env.config_dir.exists() {
+            lines.push(format!("would delete {config_dir}"));
+        }
         return Ok(());
     }
     let count = plan.changes.len();
@@ -233,6 +270,17 @@ fn revoke_and_delete<S: Security, P: ServiceSetup, H: HostBackend>(
             });
         }
         lines.push(change.line());
+    }
+    if unreadable {
+        lines.push(format!("not applied: {kept_unreadable}"));
+        return Err(InstallError::Step {
+            step: "revoke",
+            message: format!(
+                "{} can't be read, so the folder grants it lists weren't revoked; fix it \
+                 and rerun uninstall --purge",
+                file.display()
+            ),
+        });
     }
     match std::fs::remove_dir_all(env.config_dir) {
         Ok(()) => lines.push(format!("deleted {config_dir}")),

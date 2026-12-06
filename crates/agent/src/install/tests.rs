@@ -639,10 +639,17 @@ fn purge_without_baseline_revokes_services() {
     std::fs::remove_file(h.config_dir.join(DISCOVERED_FILE)).unwrap();
     let report = h.uninstall(true, false);
     assert!(report.result.is_ok(), "{report:?}");
-    assert!(has(
-        &report,
-        "discovered.toml missing or unreadable: folder permissions not checked"
-    ));
+    let notice = report
+        .lines
+        .iter()
+        .find(|l| l.contains("discovered.toml missing"))
+        .unwrap_or_else(|| panic!("{:?}", report.lines));
+    for text in [
+        "folder permissions not checked",
+        r#"icacls <dir> /findsid "NT SERVICE\tss-gameserver-agent" /t"#,
+    ] {
+        assert!(notice.contains(text), "{text}: {notice}");
+    }
     for s in GRANTED {
         assert!(!has_agent_grant(&h.security.service(s).unwrap()), "{s}");
     }
@@ -654,19 +661,44 @@ fn purge_without_baseline_revokes_services() {
         );
     }
     assert!(!h.config_dir.exists());
+}
 
-    // An unreadable one is the same.
-    let h = Host::new();
-    h.installed_and_discovered();
-    std::fs::write(h.config_dir.join(DISCOVERED_FILE), "not = [toml").unwrap();
-    let report = h.uninstall(true, false);
-    assert!(report.result.is_ok(), "{report:?}");
-    assert!(has(
-        &report,
-        "discovered.toml missing or unreadable: folder permissions not checked"
-    ));
-    for s in GRANTED {
-        assert!(!has_agent_grant(&h.security.service(s).unwrap()), "{s}");
+#[test]
+fn purge_with_unreadable_baseline_keeps_config_dir() {
+    // Present but not TOML, and present but not readable (a dir).
+    for corrupt in [true, false] {
+        let h = Host::new();
+        h.installed_and_discovered();
+        let file = h.config_dir.join(DISCOVERED_FILE);
+        if corrupt {
+            std::fs::write(&file, "not = [toml").unwrap();
+        } else {
+            std::fs::remove_file(&file).unwrap();
+            std::fs::create_dir(&file).unwrap();
+        }
+        let report = h.uninstall(true, false);
+        assert_eq!(step(&report), Some("revoke"), "{corrupt}: {report:?}");
+        // The service grants are still taken back.
+        for s in GRANTED {
+            assert!(!has_agent_grant(&h.security.service(s).unwrap()), "{s}");
+        }
+        // The config dir and the file stay: it is the only record of the folder grants.
+        assert!(h.config_dir.is_dir());
+        assert!(h.config_dir.join(KEY_FILE).is_file());
+        if corrupt {
+            assert_eq!(std::fs::read(&file).unwrap(), b"not = [toml");
+        } else {
+            assert!(file.is_dir());
+        }
+        let line = format!(
+            "not applied: delete {} (kept: discovered.toml couldn't be read)",
+            h.config_dir.display()
+        );
+        assert!(report.lines.contains(&line), "{line}: {:?}", report.lines);
+        let deleted = format!("deleted {}", h.config_dir.display());
+        assert!(!has(&report, &deleted), "{:?}", report.lines);
+        // The file's contents are never quoted.
+        assert!(!has(&report, "[toml"), "{:?}", report.lines);
     }
 }
 
@@ -783,6 +815,70 @@ fn uninstall_from_program_dir_renames_running_binary() {
     assert!(report.result.is_ok(), "{report:?}");
     assert!(old.is_file());
     assert!(report.lines.contains(&line), "{:?}", report.lines);
+}
+
+#[test]
+fn uninstall_from_program_dir_replaces_stale_old_binary() {
+    let h = Host::new();
+    let report = h.install();
+    assert!(report.result.is_ok(), "{report:?}");
+    // Left by an earlier uninstall that ran from here.
+    let old = h.program_dir.join("tss-gameserver-agent.exe.old");
+    std::fs::write(&old, b"stale build").unwrap();
+
+    let report = h.uninstall_with(&h.target(), false, false);
+    assert!(report.result.is_ok(), "{report:?}");
+    let left: Vec<_> = std::fs::read_dir(&h.program_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, [OsString::from("tss-gameserver-agent.exe.old")]);
+    assert_eq!(std::fs::read(&old).unwrap(), b"new build");
+    let line = format!(
+        "delete {} by hand after this prompt closes",
+        h.program_dir.display()
+    );
+    assert!(report.lines.contains(&line), "{:?}", report.lines);
+}
+
+#[test]
+fn purge_dry_run_prints_only_changes_with_would() {
+    let h = Host::new();
+    // The agent's own deny ACE is kept, and said so, without `would`.
+    h.security.set_service(
+        "TSS-HC1",
+        &format!(
+            "D:(D;;WP;;;{})(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)",
+            sid()
+        ),
+    );
+    h.installed_and_discovered();
+    let report = h.uninstall(true, true);
+    assert!(report.result.is_ok(), "{report:?}");
+    assert!(!has(&report, "would kept"), "{:?}", report.lines);
+    assert!(
+        report
+            .lines
+            .iter()
+            .any(|l| l.starts_with("kept on TSS-HC1: ")),
+        "{:?}",
+        report.lines
+    );
+
+    // Nothing installed and no config dir: no `would delete` for it.
+    let h = Host::new();
+    let report = h.uninstall(true, true);
+    assert!(report.result.is_ok(), "{report:?}");
+    assert!(
+        !has(&report, &format!("would delete {}", h.config_dir.display())),
+        "{:?}",
+        report.lines
+    );
+    assert!(
+        !report.lines.iter().any(|l| l.starts_with("would skip")),
+        "{:?}",
+        report.lines
+    );
 }
 
 #[test]

@@ -109,7 +109,7 @@ tss-gameserver-agent uninstall --purge --dry-run
 tss-gameserver-agent uninstall --purge
 ```
 
-additionally revokes the grants `discover` gave the agent's account on the game services and folders, then deletes the config dir (key, config, audit file and logs). Only the agent account's own entries are removed. `--dry-run` prints what would be revoked and deleted and changes nothing. If a revoke fails, the config dir is kept so that `discovered.toml` is there for a rerun. Uninstalling never touches another service and never stops a game server.
+additionally revokes the grants `discover` gave the agent's account on the game services and folders, then deletes the config dir (key, config, audit file and logs). Only the agent account's own entries are removed. `--dry-run` prints what would be revoked and deleted and changes nothing. If a revoke fails, the config dir is kept so that `discovered.toml` is there for a rerun. If `discovered.toml` is there but can't be read, the service grants are still revoked but the config dir is kept, and the command fails: fix or restore the file and rerun. If it is missing, the folder grants can't be found; the config dir is deleted anyway, and `icacls <dir> /findsid "NT SERVICE\tss-gameserver-agent" /t` finds leftover folder grants. Uninstalling never touches another service and never stops a game server.
 
 ## Exit codes
 
