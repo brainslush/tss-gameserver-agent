@@ -1,0 +1,366 @@
+//! The release binary as a real Windows service, end to end: install, start, a verified
+//! handshake with a stand-in tss-page over TLS, a graceful stop, an update, uninstall and
+//! purge. Needs admin (it installs `tss-gameserver-agent` and trusts the test CA machine-wide),
+//! so it's ignored by default; the Windows CI job (elevated, ephemeral) runs it:
+//! `cargo build -p agent --release --locked` then
+//! `cargo nextest run -p agent --test windows_service --locked --run-ignored all`.
+//!
+//! It refuses to run where the service or its Program Files dir already exists, and guards
+//! undo everything it set up (service, program dir, config dir, certificate), also on panic.
+#![cfg(windows)]
+#![allow(clippy::unwrap_used, reason = "tests")]
+
+mod support;
+
+use std::ffi::OsStr;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use agent::cli::SERVICE_RUNNING;
+use agent_host::sddl::writers_outside;
+use agent_host::{
+    SERVICE_NAME, ScmState, Security as _, ServiceSetup as _, WindowsSecurity, WindowsSetup,
+};
+use agent_protocol::ProtocolVersion;
+use base64::Engine as _;
+use ed25519_dalek::VerifyingKey;
+use support::TestServer;
+use tokio::sync::mpsc;
+
+/// The SHA-1 thumbprint of `fixtures/tls/ca.crt`
+/// (`openssl x509 -in fixtures/tls/ca.crt -noout -fingerprint -sha1`).
+const CA_THUMBPRINT: &str = "eb65aac7ad0fdd3d7e1a5149e8521854991ca976";
+
+/// How long an `install` or `uninstall` run may take.
+const PROCESS_LIMIT: Duration = Duration::from_secs(120);
+/// How long the service may take to stop (`install`'s own wait).
+const STOP_LIMIT: Duration = Duration::from_secs(60);
+
+/// `target/release/tss-gameserver-agent.exe`.
+fn release_exe() -> PathBuf {
+    let exe =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release/tss-gameserver-agent.exe");
+    assert!(
+        exe.exists(),
+        "build the release binary first (`cargo build -p agent --release --locked`): {} is missing",
+        exe.display()
+    );
+    exe
+}
+
+fn program_dir() -> PathBuf {
+    PathBuf::from(std::env::var_os("ProgramFiles").unwrap()).join(SERVICE_NAME)
+}
+
+/// Runs `certutil` (judged by its exit code only; its text is localized).
+fn certutil(args: &[&OsStr]) -> ExitStatus {
+    Command::new("certutil").args(args).status().unwrap()
+}
+
+/// The test CA in `LocalMachine\Root`; removed on drop. `localhost.crt` is a leaf signed by
+/// `ca.crt`, so the CA is what makes the page's certificate verify.
+struct TrustedCa;
+
+impl TrustedCa {
+    fn import() -> Self {
+        let ca = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/tls/ca.crt");
+        let status = certutil(&[
+            "-addstore".as_ref(),
+            "-f".as_ref(),
+            "Root".as_ref(),
+            ca.as_ref(),
+        ]);
+        assert!(status.success(), "certutil -addstore: {status}");
+        Self
+    }
+}
+
+impl Drop for TrustedCa {
+    fn drop(&mut self) {
+        let status = certutil(&[
+            "-delstore".as_ref(),
+            "Root".as_ref(),
+            CA_THUMBPRINT.as_ref(),
+        ]);
+        if !status.success() {
+            eprintln!("certutil -delstore Root {CA_THUMBPRINT}: {status}; remove it by hand");
+        }
+    }
+}
+
+/// Stops and deletes the service and removes the program dir and the config dir on drop.
+struct Cleanup {
+    config_dir: PathBuf,
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let setup = WindowsSetup::new();
+        if let Err(e) = setup.stop(SERVICE_NAME, STOP_LIMIT) {
+            eprintln!("cleanup: stop {SERVICE_NAME}: {e}");
+        }
+        if let Err(e) = setup.delete(SERVICE_NAME) {
+            eprintln!("cleanup: delete {SERVICE_NAME}: {e}");
+        }
+        for dir in [program_dir(), self.config_dir.clone()] {
+            if dir.exists()
+                && let Err(e) = std::fs::remove_dir_all(&dir)
+            {
+                eprintln!("cleanup: remove {}: {e}", dir.display());
+            }
+        }
+    }
+}
+
+struct Run {
+    status: ExitStatus,
+    stdout: String,
+    stderr: String,
+}
+
+/// Runs the release binary with `args`, killing it after `limit`.
+fn agent(args: &[&OsStr], limit: Duration) -> Run {
+    let out = tempfile::tempdir().unwrap();
+    let (stdout, stderr) = (out.path().join("stdout"), out.path().join("stderr"));
+    let mut child = Command::new(release_exe())
+        .args(args)
+        .stdout(File::create(&stdout).unwrap())
+        .stderr(File::create(&stderr).unwrap())
+        .spawn()
+        .unwrap();
+    let t0 = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if t0.elapsed() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{args:?} did not end within {limit:?}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    Run {
+        status,
+        stdout: std::fs::read_to_string(stdout).unwrap(),
+        stderr: std::fs::read_to_string(stderr).unwrap(),
+    }
+}
+
+/// `agent --config-dir <dir> <args>`, which must succeed.
+fn agent_ok(dir: &Path, args: &[&str]) -> Run {
+    let mut all: Vec<&OsStr> = vec!["--config-dir".as_ref(), dir.as_os_str()];
+    all.extend(args.iter().map(AsRef::<OsStr>::as_ref));
+    let run = agent(&all, PROCESS_LIMIT);
+    assert!(
+        run.status.success(),
+        "{args:?}: {}\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        run.stdout,
+        run.stderr
+    );
+    run
+}
+
+/// The `ed25519:<base64>` line `install` printed.
+fn printed_key(stdout: &str) -> VerifyingKey {
+    let line = stdout
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("ed25519:"))
+        .unwrap_or_else(|| panic!("no public key line in:\n{stdout}"));
+    let bytes: [u8; 32] = base64::engine::general_purpose::STANDARD
+        .decode(line)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    VerifyingKey::from_bytes(&bytes).unwrap()
+}
+
+/// Polls the service until `done` holds, at most `limit`.
+fn wait_for(limit: Duration, done: impl Fn(Option<&agent_host::Installed>) -> bool) {
+    let setup = WindowsSetup::new();
+    let t0 = Instant::now();
+    loop {
+        // Querying a service marked for deletion may fail until it's gone.
+        if let Ok(installed) = setup.query(SERVICE_NAME)
+            && done(installed.as_ref())
+        {
+            return;
+        }
+        assert!(
+            t0.elapsed() < limit,
+            "{SERVICE_NAME}: still {:?} after {limit:?}",
+            setup.query(SERVICE_NAME)
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Every line of every agent log file in `dir\logs`.
+fn agent_log(dir: &Path) -> String {
+    let mut text = String::new();
+    for entry in std::fs::read_dir(dir.join("logs")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension() == Some("log".as_ref()) {
+            text.push_str(&std::fs::read_to_string(path).unwrap());
+        }
+    }
+    text
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PageEvent {
+    /// The agent connected; whether it signed the challenge with the installed key.
+    Handshake(bool),
+    /// The connection ended; whether the agent sent Close first.
+    Ended { closed: bool },
+}
+
+/// The stand-in page: once `expected` is set, it authenticates each connection against it
+/// and reports what happened.
+async fn start_page(
+    expected: Arc<OnceLock<VerifyingKey>>,
+) -> (TestServer, mpsc::UnboundedReceiver<PageEvent>) {
+    let (events_tx, events) = mpsc::unbounded_channel();
+    let server = TestServer::start(move |mut conn, _| {
+        let expected = Arc::clone(&expected);
+        let events = events_tx.clone();
+        async move {
+            let Some(key) = expected.get().copied() else {
+                return;
+            };
+            let verified = conn.authenticate(&key, ProtocolVersion::CURRENT).await;
+            let _ = events.send(PageEvent::Handshake(verified));
+            if verified {
+                let closed = conn.expect_close().await;
+                let _ = events.send(PageEvent::Ended { closed });
+            }
+        }
+    })
+    .await;
+    (server, events)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs admin and the release binary; CI runs it"]
+async fn install_start_stop_update_uninstall() {
+    let setup = WindowsSetup::new();
+    assert_eq!(
+        setup.query(SERVICE_NAME).unwrap(),
+        None,
+        "{SERVICE_NAME} is installed on this machine; this test runs only where it isn't"
+    );
+    assert!(
+        !program_dir().exists(),
+        "{} exists; this test runs only where it doesn't",
+        program_dir().display()
+    );
+    release_exe();
+
+    // 1. Trust the test CA.
+    let _ca = TrustedCa::import();
+    let base = tempfile::tempdir().unwrap();
+    let dir = base.path().join("config");
+    let _cleanup = Cleanup {
+        config_dir: dir.clone(),
+    };
+
+    // 2. The page over TLS; it knows the agent's key once install printed it.
+    let expected: Arc<OnceLock<VerifyingKey>> = Arc::new(OnceLock::new());
+    let (server, mut events) = start_page(Arc::clone(&expected)).await;
+    let mut next_event = async |limit: Duration| {
+        tokio::time::timeout(limit, events.recv())
+            .await
+            .unwrap_or_else(|_| panic!("the page saw nothing within {limit:?}"))
+            .unwrap()
+    };
+
+    // 3. Install with the config dir.
+    let installed = tokio::task::block_in_place(|| agent_ok(&dir, &["install"]));
+    assert!(installed.stdout.contains("new key"), "{}", installed.stdout);
+    expected.set(printed_key(&installed.stdout)).unwrap();
+    let key_file = dir.join("agent.key");
+    let key_bytes = std::fs::read(&key_file).unwrap();
+    assert_eq!(
+        setup.query(SERVICE_NAME).unwrap().unwrap().state,
+        ScmState::Stopped
+    );
+
+    // 4. The config: the page on localhost, no game service allowlisted here.
+    std::fs::write(
+        dir.join("agent.toml"),
+        format!(
+            "site_url = \"https://localhost:{}\"\n\n[allowlist]\nmatch = \"glob\"\n\
+             include = [\"TSS-ACCEPTANCE-NONE-*\"]\n",
+            server.port
+        ),
+    )
+    .unwrap();
+
+    // 5. and 6. Start; the page gets a verified handshake.
+    setup.start(SERVICE_NAME).unwrap();
+    assert_eq!(
+        next_event(Duration::from_secs(30)).await,
+        PageEvent::Handshake(true)
+    );
+    tokio::task::block_in_place(|| {
+        wait_for(Duration::from_secs(10), |s| {
+            s.is_some_and(|s| s.state == ScmState::Running)
+        });
+    });
+
+    // `run` refuses while the service runs (bounded: a `run` that didn't refuse is killed).
+    let run = tokio::task::block_in_place(|| {
+        agent(
+            &["--config-dir".as_ref(), dir.as_os_str(), "run".as_ref()],
+            Duration::from_secs(30),
+        )
+    });
+    assert!(!run.status.success());
+    assert!(run.stderr.contains(SERVICE_RUNNING), "{}", run.stderr);
+
+    // 7. Stop: the page gets Close, and the service exited with code 0.
+    tokio::task::block_in_place(|| setup.stop(SERVICE_NAME, STOP_LIMIT)).unwrap();
+    assert_eq!(
+        next_event(Duration::from_secs(15)).await,
+        PageEvent::Ended { closed: true }
+    );
+    let stopped = setup.query(SERVICE_NAME).unwrap().unwrap();
+    assert_eq!(stopped.state, ScmState::Stopped);
+    assert_eq!(stopped.exit_code, Some(0));
+    let log = agent_log(&dir);
+    assert!(log.contains("stopped on request"), "{log}");
+
+    // 8. Install again: the key stays, and so does the state (Stopped).
+    let again = tokio::task::block_in_place(|| agent_ok(&dir, &["install"]));
+    assert!(again.stdout.contains("key unchanged"), "{}", again.stdout);
+    assert_eq!(printed_key(&again.stdout), *expected.get().unwrap());
+    assert_eq!(std::fs::read(&key_file).unwrap(), key_bytes);
+    assert_eq!(
+        setup.query(SERVICE_NAME).unwrap().unwrap().state,
+        ScmState::Stopped
+    );
+
+    // 11. (Taken before the purge.) Only Administrators and SYSTEM may write the config dir.
+    let dacl = WindowsSecurity.path_dacl(&dir).unwrap().unwrap();
+    assert_eq!(
+        writers_outside(&dacl, &["BA", "SY", "S-1-5-32-544", "S-1-5-18"]),
+        Vec::<String>::new(),
+        "{dacl}"
+    );
+
+    // 9. Uninstall: the service and the program dir go, the config dir stays.
+    tokio::task::block_in_place(|| {
+        agent_ok(&dir, &["uninstall"]);
+        wait_for(Duration::from_secs(30), |s| s.is_none());
+    });
+    assert!(!program_dir().exists(), "{}", program_dir().display());
+    assert!(dir.join("agent.key").exists());
+
+    // 10. Purge: the config dir goes too.
+    tokio::task::block_in_place(|| agent_ok(&dir, &["uninstall", "--purge"]));
+    assert!(!dir.exists(), "{}", dir.display());
+}

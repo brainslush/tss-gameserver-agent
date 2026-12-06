@@ -21,4 +21,4 @@ Do this on the production host after `docs/install.md`, First install. Tick each
 
   `sc.exe query tss-gameserver-agent` still works.
 - [ ] **Exit code visibility.** Optional: put a deliberate typo into `agent.toml` and start the service. It stops with `SERVICE_EXIT_CODE : 10` and the log names the problem. Fix the file and start it again.
-- [ ] **Uninstall dry run.** `tss-gameserver-agent uninstall --purge --dry-run` lists what it would revoke and delete, and changes nothing.
+- [ ] **Uninstall dry run.** `.\tss-gameserver-agent.exe uninstall --purge --dry-run` (elevated, from the unzip folder) lists what it would revoke and delete, and changes nothing.

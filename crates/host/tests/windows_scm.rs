@@ -229,13 +229,11 @@ fn setup_create_update_query_delete() {
     assert_eq!(setup.query(NAME).unwrap(), None);
 
     setup.create(NAME, &spec).unwrap();
-    assert_eq!(
-        setup.query(NAME).unwrap(),
-        Some(agent_host::Installed {
-            state: ScmState::Stopped,
-            binary: exe.clone(),
-        })
-    );
+    // Its exit code before the first start is the SCM's "never started"; not checked here.
+    let installed = setup.query(NAME).unwrap().unwrap();
+    assert_eq!(installed.state, ScmState::Stopped);
+    assert_eq!(installed.binary, exe);
+    assert!(installed.exit_code.is_some());
 
     let manager =
         ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).unwrap();

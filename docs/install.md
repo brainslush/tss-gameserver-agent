@@ -26,7 +26,7 @@ No Rust toolchain and no VC++ redistributable are needed.
 | Audit trail | `audit.jsonl` |
 | Agent log | `logs\agent.YYYY-MM-DD.log` |
 
-All commands accept `--config-dir DIR` before the command name. Use it only for tests; `install --config-dir DIR` records it in the service's command line.
+All commands accept `--config-dir DIR`, before or after the command name. Use it only for tests; `install --config-dir DIR` records it in the service's command line.
 
 ## First install
 
@@ -53,10 +53,11 @@ All commands accept `--config-dir DIR` before the command name. Use it only for 
    `site_url` and `[allowlist]` are required. Unknown keys are rejected. Optional keys: `follow_interval_ms`, `[rate_limits]` (`per_service_per_minute`, `global_per_minute`), `[logs] memory_mib`, `[patterns]` and `[log] level` (`error`, `warn`, `info` or `debug`; default `info`). See `fixtures/config/agent.toml` in the repository for a fuller example.
 5. Read what discover would change, then apply it:
    ```powershell
-   tss-gameserver-agent discover --dry-run
-   tss-gameserver-agent discover
+   cd "C:\Program Files\tss-gameserver-agent"
+   .\tss-gameserver-agent.exe discover --dry-run
+   .\tss-gameserver-agent.exe discover
    ```
-   (Run these from `C:\Program Files\tss-gameserver-agent\` or the unzip folder.)
+   The program is not on `PATH`, so run it as `.\tss-gameserver-agent.exe` from its folder (or the unzip folder), or by its full path.
 6. Start the service:
    ```powershell
    sc.exe start tss-gameserver-agent
@@ -74,14 +75,15 @@ Then work through `docs/smoke-checklist.md`.
 
 ## Rerun discover
 
-Run `discover` again after a game service is added, removed or renamed:
+Run `discover` again after a game service is added, removed or renamed, in an elevated prompt:
 
 ```powershell
-tss-gameserver-agent discover --dry-run
-tss-gameserver-agent discover
+cd "C:\Program Files\tss-gameserver-agent"
+.\tss-gameserver-agent.exe discover --dry-run
+.\tss-gameserver-agent.exe discover
 ```
 
-Read the dry run first. Restart the agent afterwards so it reads `discovered.toml`:
+Read the dry run first. The agent reads its config only when it starts, so restart it afterwards to pick up `discovered.toml`:
 
 ```powershell
 sc.exe stop tss-gameserver-agent
@@ -94,26 +96,26 @@ The service writes `C:\ProgramData\tss-gameserver-agent\logs\agent.YYYY-MM-DD.lo
 
 Every reason the agent ends is logged before the process exits.
 
-`tss-gameserver-agent run` is for the foreground. It logs to the terminal only and refuses to start while the service is running.
+`tss-gameserver-agent.exe run` is for the foreground. It logs to the terminal only and refuses to start unless the installed service is stopped (`the installed service is running; stop it first (sc.exe stop tss-gameserver-agent)`): two agents with one key would keep replacing each other at tss-page.
 
 ## Uninstall and purge
 
 ```powershell
-tss-gameserver-agent uninstall
+.\tss-gameserver-agent.exe uninstall
 ```
 
-stops and deletes the service and removes the Program Files folder. It keeps the config dir, the key and the access grants that `discover` made. If you run it from the Program Files copy, that file cannot be deleted while it runs; the message says what to delete by hand. Rerunning `uninstall` is safe.
+run in an elevated prompt from the unzip folder, stops and deletes the service and removes the Program Files folder. It keeps the config dir, the key and the access grants that `discover` made. If you run it from the Program Files copy, that file cannot be deleted while it runs; the message says what to delete by hand. Rerunning `uninstall` is safe.
 
 ```powershell
-tss-gameserver-agent uninstall --purge --dry-run
-tss-gameserver-agent uninstall --purge
+.\tss-gameserver-agent.exe uninstall --purge --dry-run
+.\tss-gameserver-agent.exe uninstall --purge
 ```
 
 additionally revokes the grants `discover` gave the agent's account on the game services and folders, then deletes the config dir (key, config, audit file and logs). Only the agent account's own entries are removed. `--dry-run` prints what would be revoked and deleted and changes nothing. If a revoke fails, the config dir is kept so that `discovered.toml` is there for a rerun. If `discovered.toml` is there but can't be read, the service grants are still revoked but the config dir is kept, and the command fails: fix or restore the file and rerun. If it is missing, the folder grants can't be found; the config dir is deleted anyway, and `icacls <dir> /findsid "NT SERVICE\tss-gameserver-agent" /t` finds leftover folder grants. Uninstalling never touches another service and never stops a game server.
 
 ## Exit codes
 
-When the service stops on its own, `sc.exe query tss-gameserver-agent` shows the code as `SERVICE_EXIT_CODE`. The reason is in the log file.
+When the service stops on its own, `sc.exe query tss-gameserver-agent` shows `WIN32_EXIT_CODE` 1066 (a service-specific error) and the code below as `SERVICE_EXIT_CODE`. The reason is in the log file. These codes are the service's; `run` prints the reason and exits with 1.
 
 | Code | Reason | What to do |
 |---|---|---|
@@ -132,6 +134,6 @@ Recovery: Windows restarts the service after 10 s, 10 s and 60 s, and resets the
 - **The service stops at once with code 10.** `agent.toml` or `discovered.toml` is invalid. The log names the key or line. Fix it and start the service again.
 - **Code 11.** The key is missing, unreadable or readable by others. Do not run `keygen --force` unless you mean to replace the identity: tss-page then needs the new public key. Rerun `install` to restore the config dir permissions.
 - **The panel shows the agent offline.** Check `sc.exe query tss-gameserver-agent`, then the newest log file. Check that `site_url` is correct and the page's certificate is valid, and that the key in tss-page matches the public key (`tss-gameserver-agent keygen` refuses to replace an existing key and does not print it again; the one printed by `install` is the one to use).
-- **`run` refuses to start.** The service is running. Stop it first.
+- **`run` refuses to start.** The installed service is running (or starting or stopping). Stop it first with `sc.exe stop tss-gameserver-agent`.
 - **Only part of the services show in the panel.** Rerun `discover --dry-run`, then check the allowlist in `agent.toml`.
-- **A non-admin can change something.** That is a bug. Rerun `install`, which resets the config dir, the service DACL and the Program Files check, and report it.
+- **A non-admin can change something.** That is a bug; report it. Rerun `install`: it resets the permissions of the config dir and of the service. It does not change the Program Files dir: if others can write there, `install` refuses and names who, and you fix that folder's permissions by hand.

@@ -51,3 +51,7 @@ jobs:
       # Admin-only tests (the runner is elevated): install a dummy service, query, start, stop,
       # and set its DACL.
       - run: cargo nextest run -p agent-host --test windows_scm --test windows_security --locked --run-ignored all
+      # Admin-only acceptance: the release binary installed as the real service, started, stopped
+      # (graceful Close at a stand-in tss-page), updated, uninstalled and purged.
+      - run: cargo build -p agent --release --locked
+      - run: cargo nextest run -p agent --test windows_service --locked --run-ignored all

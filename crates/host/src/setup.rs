@@ -36,6 +36,10 @@ pub struct Installed {
     pub state: ScmState,
     /// The executable, without arguments.
     pub binary: PathBuf,
+    /// While stopped, the code it last exited with, from the structured status: the
+    /// service-specific code if it reported one, its Win32 code otherwise (`0` after a clean
+    /// stop). `None` while not stopped.
+    pub exit_code: Option<u32>,
 }
 
 pub trait ServiceSetup {

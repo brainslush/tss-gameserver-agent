@@ -16,5 +16,6 @@ pub mod logging;
 pub mod logs;
 pub mod monitor;
 pub mod runtime;
+pub mod service;
 pub mod session;
 pub mod shutdown;

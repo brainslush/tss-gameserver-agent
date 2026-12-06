@@ -7,15 +7,13 @@ use clap::{Parser, Subcommand};
 
 use std::sync::Arc;
 
-use agent_core::config::{Config, LogLevel, SitePolicy};
-use agent_host::mock::MockHost;
-use agent_host::{Clock, HostBackend, SystemClock};
+use agent_core::config::{Config, LogLevel};
+use agent_host::{Clock, HostBackend};
 
-use crate::backoff::Timings;
-use crate::conn::endpoint;
 use crate::key::{AgentKey, KEY_FILE};
 use crate::logging::{self, LogOutput};
 use crate::runtime::{self, RunError, Started};
+use crate::service::{Backend, RUNTIME_DROP, start_and_serve_on};
 use crate::session::{self, SessionSettings};
 use crate::shutdown::Shutdown;
 
@@ -68,6 +66,9 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// The service's entry point; only the service manager runs it.
+    #[command(hide = true)]
+    Service,
 }
 
 /// Runs the command line and returns the process exit code.
@@ -107,7 +108,18 @@ fn run(cli: Cli) -> Result<(), String> {
             let _log = logging::init(LogOutput::Stderr, LogLevel::Info)?;
             uninstall(&dir, purge, dry_run)
         }
+        Command::Service => service_dispatch(dir),
     }
+}
+
+#[cfg(windows)]
+fn service_dispatch(dir: PathBuf) -> Result<(), String> {
+    crate::service::dispatch(dir)
+}
+
+#[cfg(not(windows))]
+fn service_dispatch(_: PathBuf) -> Result<(), String> {
+    Err("agent service runs on Windows only".to_owned())
 }
 
 /// `dir` is the config dir; `given` is `--config-dir` as given, recorded in the service.
@@ -207,28 +219,20 @@ fn discover(_: &Path, _: bool) -> Result<(), String> {
     Err("agent discover needs Windows".to_owned())
 }
 
+/// What `run` says while the installed service runs.
+pub const SERVICE_RUNNING: &str =
+    "the installed service is running; stop it first (sc.exe stop tss-gameserver-agent)";
+
 fn run_agent(dir: &Path, mock: bool) -> Result<(), String> {
-    let policy = if mock {
-        SitePolicy::LoopbackOnly
+    let backend = if mock {
+        Backend::Mock
     } else if cfg!(windows) {
-        SitePolicy::HttpsOnly
+        refuse_while_service_runs()?;
+        Backend::Host
     } else {
         return Err("agent run needs Windows; use --mock".to_owned());
     };
-    let config = Config::load_with(dir, policy).map_err(|e| e.to_string())?;
-    // The level comes from the config, so config errors above go to stderr unformatted.
-    let _log = logging::init(LogOutput::Stderr, config.log_level())?;
-    let key = AgentKey::load(&dir.join(KEY_FILE)).map_err(|e| e.to_string())?;
-    let tls = native_tls::TlsConnector::new().map_err(|e| format!("TLS setup: {e}"))?;
-    let settings = SessionSettings {
-        url: endpoint(config.site_url()),
-        site_host: config.site_host().to_owned(),
-        tls,
-        timings: Timings::default(),
-        build: env!("CARGO_PKG_VERSION").to_owned(),
-    };
     let runtime = tokio::runtime::Runtime::new().map_err(|e| format!("tokio runtime: {e}"))?;
-    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let served = runtime.block_on(async move {
         let (trigger, shutdown) = Shutdown::new();
         // The trigger lives in this task for the rest of the process: dropped unset, the
@@ -245,50 +249,32 @@ fn run_agent(dir: &Path, mock: bool) -> Result<(), String> {
                 }
             }
         });
-        if mock {
-            tracing::warn!("--mock: serving a fake host built from fixtures, not this machine");
-            let host = Arc::new(MockHost::new(Arc::clone(&clock)).map_err(RunError::Start)?);
-            serve(host, &config, dir, clock, settings, key, shutdown).await
-        } else {
-            serve_host(&config, dir, clock, settings, key, shutdown).await
-        }
+        start_and_serve_on(backend, dir, LogOutput::Stderr, shutdown).await
     });
-    match served {
-        Ok(()) => Ok(()),
-        Err(RunError::TaskDied(died)) => {
-            tracing::error!(task = died.task, message = %died.message, "a supervised task died; exiting");
-            Err(died.to_string())
-        }
-        Err(e @ RunError::Start(_)) => Err(e.to_string()),
+    // Bounded: a plain drop would wait for host calls in flight.
+    runtime.shutdown_timeout(RUNTIME_DROP);
+    served.map_err(|reason| format!("{reason}; the reason is logged above"))
+}
+
+/// Refuses while the installed service is not stopped: two agents with one key would keep
+/// replacing each other at tss-page and share the audit file.
+#[cfg(windows)]
+fn refuse_while_service_runs() -> Result<(), String> {
+    use agent_host::{SERVICE_NAME, ScmState, ServiceSetup as _, WindowsSetup};
+
+    match WindowsSetup::new().query(SERVICE_NAME) {
+        Ok(Some(service)) if service.state != ScmState::Stopped => Err(SERVICE_RUNNING.to_owned()),
+        Ok(_) => Ok(()),
+        Err(e) => Err(format!(
+            "can't check whether {SERVICE_NAME} is running: {e}"
+        )),
     }
 }
 
-#[cfg(windows)]
-async fn serve_host(
-    config: &Config,
-    dir: &Path,
-    clock: Arc<dyn Clock>,
-    settings: SessionSettings,
-    key: AgentKey,
-    shutdown: Shutdown,
-) -> Result<(), RunError> {
-    let host = Arc::new(agent_host::WindowsHost::new());
-    serve(host, config, dir, clock, settings, key, shutdown).await
-}
-
 #[cfg(not(windows))]
-#[allow(clippy::unused_async, reason = "mirrors the Windows version")]
-async fn serve_host(
-    _: &Config,
-    _: &Path,
-    _: Arc<dyn Clock>,
-    _: SessionSettings,
-    _: AgentKey,
-    _: Shutdown,
-) -> Result<(), RunError> {
-    Err(RunError::Start(
-        "agent run needs Windows; use --mock".to_owned(),
-    ))
+#[allow(clippy::unnecessary_wraps, reason = "mirrors the Windows version")]
+fn refuse_while_service_runs() -> Result<(), String> {
+    Ok(())
 }
 
 /// Starts the agent over `host` (see [`runtime::start`]) and serves tss-page until

@@ -11,6 +11,9 @@ use tracing_appender::rolling::{Builder, Rotation};
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::time::FormatTime;
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
+use tracing_subscriber::{Registry, reload};
 
 /// The log directory's name, next to the config.
 pub const LOG_DIR: &str = "logs";
@@ -27,10 +30,22 @@ pub enum LogOutput {
     File(PathBuf),
 }
 
-/// Flushes the file writer when dropped. Keep it alive as long as the process logs.
+/// Flushes the file writer when dropped, and changes the level. Keep it alive as long as the
+/// process logs.
 #[derive(Debug)]
 pub struct LogGuard {
+    level: reload::Handle<LevelFilter, Registry>,
     _flush_on_drop: Option<WorkerGuard>,
+}
+
+impl LogGuard {
+    /// Logs at `level` from now on.
+    ///
+    /// # Errors
+    /// A message if the subscriber is gone.
+    pub fn set_level(&self, level: LogLevel) -> Result<(), String> {
+        self.level.reload(filter(level)).map_err(|e| e.to_string())
+    }
 }
 
 /// Timestamps as `2026-12-04T15:00:00.000Z`.
@@ -51,23 +66,21 @@ fn filter(level: LogLevel) -> LevelFilter {
     }
 }
 
-/// Installs the global subscriber.
+/// Installs the global subscriber, at `level` until [`LogGuard::set_level`] changes it.
 ///
 /// # Errors
 /// A message if the log directory or file can't be opened, or a subscriber is already set.
 pub fn init(output: LogOutput, level: LogLevel) -> Result<LogGuard, String> {
-    let builder = tracing_subscriber::fmt()
-        .with_max_level(filter(level))
-        .with_timer(UtcIso);
-    match output {
+    let (level_layer, handle) = reload::Layer::new(filter(level));
+    let fmt = tracing_subscriber::fmt::layer().with_timer(UtcIso);
+    let flush = match output {
         LogOutput::Stderr => {
-            builder
-                .with_writer(std::io::stderr)
+            tracing_subscriber::registry()
+                .with(level_layer)
+                .with(fmt.with_writer(std::io::stderr))
                 .try_init()
                 .map_err(|e| e.to_string())?;
-            Ok(LogGuard {
-                _flush_on_drop: None,
-            })
+            None
         }
         LogOutput::File(dir) => {
             let appender = Builder::new()
@@ -78,21 +91,42 @@ pub fn init(output: LogOutput, level: LogLevel) -> Result<LogGuard, String> {
                 .build(&dir)
                 .map_err(|e| format!("{}: {e}", dir.display()))?;
             let (writer, guard) = tracing_appender::non_blocking(appender);
-            builder
-                .with_writer(writer)
-                .with_ansi(false)
+            tracing_subscriber::registry()
+                .with(level_layer)
+                .with(fmt.with_writer(writer).with_ansi(false))
                 .try_init()
                 .map_err(|e| e.to_string())?;
-            Ok(LogGuard {
-                _flush_on_drop: Some(guard),
-            })
+            Some(guard)
         }
-    }
+    };
+    Ok(LogGuard {
+        level: handle,
+        _flush_on_drop: flush,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn level_can_change_after_init() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = init(LogOutput::File(dir.path().to_owned()), LogLevel::Info).unwrap();
+        tracing::debug!("hidden debug");
+        guard.set_level(LogLevel::Debug).unwrap();
+        tracing::debug!("shown debug");
+        guard.set_level(LogLevel::Warn).unwrap();
+        tracing::info!("hidden info");
+        tracing::warn!("shown warn");
+        drop(guard);
+
+        let entry = std::fs::read_dir(dir.path()).unwrap().next().unwrap();
+        let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+        assert!(text.contains("shown debug"), "{text}");
+        assert!(text.contains("shown warn"), "{text}");
+        assert!(!text.contains("hidden"), "{text}");
+    }
 
     #[test]
     fn file_lines_are_utc_iso() {

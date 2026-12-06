@@ -5,13 +5,14 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use windows_service::service::{
-    Service, ServiceAccess, ServiceAction, ServiceActionType, ServiceErrorControl,
+    Service, ServiceAccess, ServiceAction, ServiceActionType, ServiceErrorControl, ServiceExitCode,
     ServiceFailureActions, ServiceFailureResetPeriod, ServiceInfo, ServiceStartType, ServiceState,
     ServiceType,
 };
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
 use super::ffi;
+use crate::ScmState;
 use crate::setup::{Installed, RECOVERY, RECOVERY_RESET, ServiceSetup, ServiceSpec, binary_of};
 use crate::windows_rules::scm_state;
 
@@ -118,10 +119,19 @@ impl ServiceSetup for WindowsSetup {
             Err(e) => return Err(e),
         };
         let (state, _pid) = ffi::query_service_status(&service)?;
+        let state = scm_state(state);
+        let exit_code = if state == ScmState::Stopped {
+            match service.query_status().map_err(io_error)?.exit_code {
+                ServiceExitCode::Win32(code) | ServiceExitCode::ServiceSpecific(code) => Some(code),
+            }
+        } else {
+            None
+        };
         let config = service.query_config().map_err(io_error)?;
         Ok(Some(Installed {
-            state: scm_state(state),
+            state,
             binary: binary_of(&config.executable_path.to_string_lossy()),
+            exit_code,
         }))
     }
 

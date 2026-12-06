@@ -37,6 +37,7 @@ impl FakeSetup {
             Installed {
                 state,
                 binary: binary.to_owned(),
+                exit_code: None,
             },
         );
     }
