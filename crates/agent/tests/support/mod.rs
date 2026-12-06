@@ -282,6 +282,17 @@ pub fn start_agent_with<H: Handler>(
     timings: Timings,
 ) -> RunningAgent {
     let (pushes, _) = broadcast::channel(16);
+    start_agent_on(url, key, Arc::new(handler), timings, pushes)
+}
+
+/// Like [`start_agent_with`], pushing through `pushes` (the handler's own sender).
+pub fn start_agent_on<H: Handler>(
+    url: Url,
+    key: AgentKey,
+    handler: Arc<H>,
+    timings: Timings,
+    pushes: broadcast::Sender<Push>,
+) -> RunningAgent {
     let settings = SessionSettings {
         url,
         site_host: "localhost".to_owned(),
@@ -293,7 +304,7 @@ pub fn start_agent_with<H: Handler>(
     let task = tokio::spawn({
         let pushes = pushes.clone();
         async move {
-            session::run(settings, key, Arc::new(handler), pushes, shutdown).await;
+            session::run(settings, key, handler, pushes, shutdown).await;
         }
     });
     RunningAgent {

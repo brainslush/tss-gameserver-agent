@@ -56,6 +56,11 @@ pub enum ServeEnd {
     Shutdown,
     /// Nothing arrived for `silence_limit`.
     Silent,
+    /// Pushes outran the connection and `skipped` were lost; the agent sent Close so tss-page
+    /// reconnects and starts from a fresh snapshot.
+    Lagged {
+        skipped: u64,
+    },
     Error(String),
 }
 
@@ -147,6 +152,12 @@ where
                 }
                 Err(broadcast::error::RecvError::Lagged(n)) => {
                     tracing::warn!(skipped = n, "pushes came faster than the connection took them");
+                    let close = async {
+                        let _ = out.send(Message::Close(None)).await;
+                        let _ = (&mut writer.0).await;
+                    };
+                    let _ = tokio::time::timeout(CLOSE_WAIT, close).await;
+                    return ServeEnd::Lagged { skipped: n };
                 }
                 Err(broadcast::error::RecvError::Closed) => forwarding = false,
             },
