@@ -39,13 +39,6 @@ pub struct Supervised {
 }
 
 impl Supervised {
-    /// Test hook: supervises the given tasks as [`start`] would.
-    #[doc(hidden)]
-    #[must_use]
-    pub const fn new(monitor: JoinHandle<()>, registry: RegistryTasks) -> Self {
-        Self { monitor, registry }
-    }
-
     /// Resolves when the first task ends, naming it.
     pub async fn died(self) -> TaskDied {
         let Self {
@@ -127,6 +120,38 @@ pub async fn start<H: HostBackend + 'static>(
 where
     H::File: 'static,
 {
+    start_with(host, config, config_dir, clock, build, false).await
+}
+
+/// Test hook: [`start`], but the log registry's events task ends after its first event.
+///
+/// # Errors
+/// As [`start`].
+#[doc(hidden)]
+pub async fn start_with_dying_events<H: HostBackend + 'static>(
+    host: Arc<H>,
+    config: &Config,
+    config_dir: &Path,
+    clock: Arc<dyn Clock>,
+    build: String,
+) -> Result<Started<H>, String>
+where
+    H::File: 'static,
+{
+    start_with(host, config, config_dir, clock, build, true).await
+}
+
+async fn start_with<H: HostBackend + 'static>(
+    host: Arc<H>,
+    config: &Config,
+    config_dir: &Path,
+    clock: Arc<dyn Clock>,
+    build: String,
+    events_end_after_first: bool,
+) -> Result<Started<H>, String>
+where
+    H::File: 'static,
+{
     let topo = Arc::new(Topology::from_config(config));
     let (pushes, _) = broadcast::channel(256);
     let audit_path = config_dir.join(AUDIT_FILE);
@@ -144,14 +169,25 @@ where
     )
     .await
     .map_err(|e| format!("watching the host: {e}"))?;
-    let (registry, registry_tasks) = Registry::spawn(
-        Arc::clone(&host),
-        Arc::clone(&topo),
-        config,
-        &monitor,
-        pushes.clone(),
-    )
-    .await;
+    let (registry, registry_tasks) = if events_end_after_first {
+        Registry::spawn_with_dying_events(
+            Arc::clone(&host),
+            Arc::clone(&topo),
+            config,
+            &monitor,
+            pushes.clone(),
+        )
+        .await
+    } else {
+        Registry::spawn(
+            Arc::clone(&host),
+            Arc::clone(&topo),
+            config,
+            &monitor,
+            pushes.clone(),
+        )
+        .await
+    };
     let logs = Arc::new(LogsHandler::new(
         registry,
         Arc::clone(&topo),

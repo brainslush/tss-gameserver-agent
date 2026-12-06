@@ -137,7 +137,8 @@ pub(crate) fn mask_into<'a>(line: &'a str, out: &mut Vec<Masked<'a>>) {
 /// `tokens`' buffer, emptied, for tokens of another line.
 pub(crate) fn recycle<'b>(mut tokens: Vec<Masked<'_>>) -> Vec<Masked<'b>> {
     tokens.clear();
-    // Collecting an emptied vector into one of the same layout reuses its buffer.
+    // Collecting an emptied vector into one of the same layout usually reuses its buffer,
+    // but std does not promise it: only the empty result is relied on.
     tokens.into_iter().map(|_| unreachable!()).collect()
 }
 

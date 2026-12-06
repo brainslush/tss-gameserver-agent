@@ -13,13 +13,10 @@ use std::time::{Duration, SystemTime};
 
 use agent::cli;
 use agent::key::AgentKey;
-use agent::logs::Registry;
-use agent::monitor::{self, Settings};
-use agent::runtime::{RunError, Supervised};
+use agent::runtime::{self, RunError};
 use agent::session::SessionSettings;
 use agent::shutdown::Shutdown;
 use agent_core::config::WinPath;
-use agent_core::topology::Topology;
 use agent_host::mock::{MockFile, MockHost};
 use agent_host::{
     A2sInfo, Clock, DirEntry, EventSink, GameProcess, HostBackend, HostError, ServiceInfo,
@@ -28,7 +25,6 @@ use agent_host::{
 use agent_protocol::ServiceId;
 use harness::{HC1_DIR, PausedClock, config, id, path};
 use support::{TIMINGS, test_tls};
-use tokio::sync::broadcast;
 use url::Url;
 
 /// An old RPT of TSS-HC1 that no one has open.
@@ -160,27 +156,23 @@ async fn a_dead_monitor_ends_serve() {
 }
 
 /// The registry's events task ends after its first event (the registry's own test hook, so
-/// no host call has to guess who is asking); the supervisor names it.
+/// no host call has to guess who is asking). The `Supervised` that the real `runtime::start`
+/// returns must name it.
 #[tokio::test(start_paused = true)]
 async fn a_dead_registry_event_task_is_named() {
     let (host, clock) = host();
     let config = config();
-    let topo = Arc::new(Topology::from_config(&config));
-    let (pushes, _rx) = broadcast::channel(16);
-    let (monitor, monitor_task) = monitor::spawn(
+    let dir = tempfile::tempdir().unwrap();
+    let started = runtime::start_with_dying_events(
         Arc::clone(&host),
-        Arc::clone(&topo),
-        config.allowlist().clone(),
-        Settings::new(config.follow_interval()),
+        &config,
+        dir.path(),
         clock,
-        pushes.clone(),
+        "test".to_owned(),
     )
     .await
     .unwrap();
-    let (_registry, registry_tasks) =
-        Registry::spawn_with_dying_events(Arc::clone(&host), topo, &config, &monitor, pushes).await;
-    let supervised = Supervised::new(monitor_task, registry_tasks);
-    let mut dying = pin!(supervised.died());
+    let mut dying = pin!(started.tasks.died());
     assert!(
         tokio::time::timeout(Duration::from_secs(1), &mut dying)
             .await
