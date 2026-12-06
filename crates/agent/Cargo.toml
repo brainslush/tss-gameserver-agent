@@ -28,6 +28,8 @@ regex.workspace = true
 base64.workspace = true
 clap.workspace = true
 tracing-subscriber.workspace = true
+tracing-appender.workspace = true
+zeroize.workspace = true
 serde_json.workspace = true
 serde.workspace = true
 

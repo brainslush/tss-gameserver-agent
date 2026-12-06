@@ -11,6 +11,7 @@ use ed25519_dalek::pkcs8::{
     DecodePrivateKey as _, EncodePrivateKey as _, spki::der::pem::LineEnding,
 };
 use ed25519_dalek::{Signer as _, SigningKey, VerifyingKey};
+use zeroize::Zeroizing;
 
 /// The key file's name in the config directory.
 pub const KEY_FILE: &str = "agent.key";
@@ -78,8 +79,10 @@ impl AgentKey {
             PrivateFileError::Io(e) => KeyError::Io(path.to_owned(), e),
             e @ PrivateFileError::Readable { .. } => KeyError::NotPrivate(e),
         })?;
-        let pem = std::fs::read_to_string(path).map_err(|e| KeyError::Io(path.to_owned(), e))?;
-        SigningKey::from_pkcs8_pem(&pem)
+        let pem = std::fs::read_to_string(path)
+            .map(Zeroizing::new)
+            .map_err(|e| KeyError::Io(path.to_owned(), e))?;
+        SigningKey::from_pkcs8_pem(pem.as_str())
             .map(Self)
             .map_err(|e| KeyError::Format(path.to_owned(), e.to_string()))
     }

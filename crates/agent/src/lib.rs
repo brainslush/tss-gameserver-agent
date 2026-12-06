@@ -11,6 +11,7 @@ pub mod dispatch;
 pub mod handler;
 pub mod handlers;
 pub mod key;
+pub mod logging;
 pub mod logs;
 pub mod monitor;
 pub mod runtime;

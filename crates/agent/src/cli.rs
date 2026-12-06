@@ -7,13 +7,14 @@ use clap::{Parser, Subcommand};
 
 use std::sync::Arc;
 
-use agent_core::config::{Config, SitePolicy};
+use agent_core::config::{Config, LogLevel, SitePolicy};
 use agent_host::mock::MockHost;
 use agent_host::{Clock, HostBackend, SystemClock};
 
 use crate::backoff::Timings;
 use crate::conn::endpoint;
 use crate::key::{AgentKey, KEY_FILE};
+use crate::logging::{self, LogOutput};
 use crate::runtime;
 use crate::session::{self, SessionSettings};
 
@@ -55,9 +56,6 @@ enum Command {
 
 /// Runs the command line and returns the process exit code.
 pub fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .init();
     let cli = Cli::parse();
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
@@ -72,6 +70,7 @@ fn run(cli: Cli) -> Result<(), String> {
     let dir = config_dir(cli.config_dir)?;
     match cli.command {
         Command::Keygen { force } => {
+            let _log = logging::init(LogOutput::Stderr, LogLevel::Info)?;
             let key = AgentKey::generate().map_err(|e| e.to_string())?;
             key.save_new(&dir.join(KEY_FILE), force)
                 .map_err(|e| e.to_string())?;
@@ -79,7 +78,10 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Command::Run { mock } => run_agent(&dir, mock),
-        Command::Discover { dry_run } => discover(&dir, dry_run),
+        Command::Discover { dry_run } => {
+            let _log = logging::init(LogOutput::Stderr, LogLevel::Info)?;
+            discover(&dir, dry_run)
+        }
     }
 }
 
@@ -125,6 +127,8 @@ fn run_agent(dir: &Path, mock: bool) -> Result<(), String> {
         return Err("agent run needs Windows; use --mock".to_owned());
     };
     let config = Config::load_with(dir, policy).map_err(|e| e.to_string())?;
+    // The level comes from the config, so config errors above go to stderr unformatted.
+    let _log = logging::init(LogOutput::Stderr, config.log_level())?;
     let key = AgentKey::load(&dir.join(KEY_FILE)).map_err(|e| e.to_string())?;
     let tls = native_tls::TlsConnector::new().map_err(|e| format!("TLS setup: {e}"))?;
     let build = env!("CARGO_PKG_VERSION").to_owned();
