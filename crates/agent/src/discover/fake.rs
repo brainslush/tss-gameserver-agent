@@ -1,6 +1,6 @@
 //! An in-memory [`Security`] for tests: DACLs by service and by path (case-insensitive, as on
 //! Windows), recording every change. `create_dir` also creates the directory on disk, so files
-//! can be written into it.
+//! can be written into it; a file on disk takes a DACL even if none was set before.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -231,7 +231,8 @@ impl Security for FakeSecurity {
     }
 
     fn set_path_dacl(&self, path: &Path, dacl: &str) -> io::Result<()> {
-        if self.path(path).is_none() {
+        // A path is known when its DACL was set, or when it is a real file on disk.
+        if self.path(path).is_none() && !(path.is_absolute() && path.exists()) {
             return Err(io::Error::from(io::ErrorKind::NotFound));
         }
         self.record(Change::Path(path.to_owned(), dacl.to_owned()))?;

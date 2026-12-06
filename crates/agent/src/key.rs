@@ -108,6 +108,20 @@ impl AgentKey {
         })
     }
 
+    /// Loads the key at `path`, or creates it there if it doesn't exist. Never replaces an
+    /// existing key. The flag says whether it was created.
+    ///
+    /// # Errors
+    /// As [`AgentKey::generate`], [`AgentKey::save_new`] and [`AgentKey::load`].
+    pub fn load_or_create(path: &Path) -> Result<(Self, bool), KeyError> {
+        let key = Self::generate()?;
+        match key.save_new(path, false) {
+            Ok(()) => Ok((key, true)),
+            Err(KeyError::Exists(_)) => Ok((Self::load(path)?, false)),
+            Err(e) => Err(e),
+        }
+    }
+
     /// The public key as tss-page expects it: `ed25519:<base64 of the 32 bytes>`.
     #[must_use]
     pub fn public_line(&self) -> String {
@@ -196,6 +210,19 @@ mod tests {
         assert!(matches!(err, KeyError::Exists(_)));
         assert!(err.to_string().contains("--force"));
         assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn load_or_create_creates_once_then_keeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(KEY_FILE);
+        let (first, created) = AgentKey::load_or_create(&path).unwrap();
+        assert!(created);
+        let bytes = std::fs::read(&path).unwrap();
+        let (again, created) = AgentKey::load_or_create(&path).unwrap();
+        assert!(!created);
+        assert_eq!(again.public_line(), first.public_line());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
 
     #[cfg(unix)]

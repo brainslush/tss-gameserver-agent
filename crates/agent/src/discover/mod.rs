@@ -4,7 +4,7 @@
 mod acl;
 mod export;
 #[cfg(test)]
-mod fake;
+pub(crate) mod fake;
 #[cfg(test)]
 mod tests;
 

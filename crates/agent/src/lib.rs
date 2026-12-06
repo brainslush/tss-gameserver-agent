@@ -10,6 +10,7 @@ pub mod discover;
 pub mod dispatch;
 pub mod handler;
 pub mod handlers;
+pub mod install;
 pub mod key;
 pub mod logging;
 pub mod logs;

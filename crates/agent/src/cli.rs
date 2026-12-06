@@ -53,6 +53,9 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Install the agent as a Windows service, or update it: set up the config dir and the
+    /// key, copy this binary to Program Files and (re)configure the service. Run elevated.
+    Install,
 }
 
 /// Runs the command line and returns the process exit code.
@@ -68,6 +71,7 @@ pub fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<(), String> {
+    let given = cli.config_dir.clone();
     let dir = config_dir(cli.config_dir)?;
     match cli.command {
         Command::Keygen { force } => {
@@ -83,7 +87,44 @@ fn run(cli: Cli) -> Result<(), String> {
             let _log = logging::init(LogOutput::Stderr, LogLevel::Info)?;
             discover(&dir, dry_run)
         }
+        Command::Install => {
+            let _log = logging::init(LogOutput::Stderr, LogLevel::Info)?;
+            install(&dir, given.as_deref())
+        }
     }
+}
+
+/// `dir` is the config dir; `given` is `--config-dir` as given, recorded in the service.
+#[cfg(windows)]
+fn install(dir: &Path, given: Option<&Path>) -> Result<(), String> {
+    use crate::install::{Env, install};
+
+    let exe = std::env::current_exe().map_err(|e| format!("can't find this binary: {e}"))?;
+    let program_files = std::env::var_os("ProgramFiles").ok_or("%ProgramFiles% is not set")?;
+    let program_dir = PathBuf::from(program_files).join(agent_host::SERVICE_NAME);
+    // The service runs elsewhere, so a relative --config-dir is made absolute here.
+    let given = given
+        .map(std::path::absolute)
+        .transpose()
+        .map_err(|e| format!("--config-dir: {e}"))?;
+    let dir = given.as_deref().unwrap_or(dir);
+    let report = install(&Env {
+        security: &agent_host::WindowsSecurity,
+        setup: &agent_host::WindowsSetup::new(),
+        exe: &exe,
+        program_dir: &program_dir,
+        config_dir: dir,
+        config_dir_arg: given.as_deref(),
+    });
+    for line in &report.lines {
+        println!("{line}");
+    }
+    report.result.map_err(|e| e.to_string())
+}
+
+#[cfg(not(windows))]
+fn install(_: &Path, _: Option<&Path>) -> Result<(), String> {
+    Err("agent install needs Windows".to_owned())
 }
 
 #[cfg(windows)]
