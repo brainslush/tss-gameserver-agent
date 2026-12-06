@@ -68,7 +68,7 @@ pub enum ServeEnd {
 /// the connection has finished or been cancelled, so what the caller does next (such as
 /// [`Handler::disconnected`]) can't race a request still running.
 ///
-/// On `shutdown` it sends Close and reads on until the page's Close or the end of the
+/// On `shutdown`, or when pushes lag, it sends Close and reads on until the page's Close or the end of the
 /// connection, for at most [`CLOSE_WAIT`]. A Close from the page is answered before it
 /// returns.
 pub async fn serve<S, H>(
@@ -125,17 +125,7 @@ where
         tokio::select! {
             () = sleep_until(deadline) => return ServeEnd::Silent,
             () = shutdown.wait() => {
-                let close = async {
-                    let _ = out.send(Message::Close(None)).await;
-                    while let Some(Ok(message)) = stream.next().await {
-                        if let Message::Close(_) = message {
-                            break;
-                        }
-                    }
-                };
-                if tokio::time::timeout(CLOSE_WAIT, close).await.is_err() {
-                    tracing::warn!("tss-page did not answer Close within {} ms", CLOSE_WAIT.as_millis());
-                }
+                close_and_read_on(&out, &mut stream).await;
                 return ServeEnd::Shutdown;
             }
             ended = &mut writer.0 => {
@@ -152,11 +142,7 @@ where
                 }
                 Err(broadcast::error::RecvError::Lagged(n)) => {
                     tracing::warn!(skipped = n, "pushes came faster than the connection took them");
-                    let close = async {
-                        let _ = out.send(Message::Close(None)).await;
-                        let _ = (&mut writer.0).await;
-                    };
-                    let _ = tokio::time::timeout(CLOSE_WAIT, close).await;
+                    close_and_read_on(&out, &mut stream).await;
                     return ServeEnd::Lagged { skipped: n };
                 }
                 Err(broadcast::error::RecvError::Closed) => forwarding = false,
@@ -194,6 +180,29 @@ where
                 }
             }
         }
+    }
+}
+
+/// Sends Close, then reads on until the page's Close or the end of the connection, for at most
+/// [`CLOSE_WAIT`]. Reading on matters: a socket closed with the page's Close still unread is
+/// reset on Windows, and the page then never sees ours.
+async fn close_and_read_on<St>(out: &mpsc::Sender<Message>, stream: &mut St)
+where
+    St: Stream<Item = Result<Message, WsError>> + Unpin,
+{
+    let close = async {
+        let _ = out.send(Message::Close(None)).await;
+        while let Some(Ok(message)) = stream.next().await {
+            if let Message::Close(_) = message {
+                break;
+            }
+        }
+    };
+    if tokio::time::timeout(CLOSE_WAIT, close).await.is_err() {
+        tracing::warn!(
+            "tss-page did not answer Close within {} ms",
+            CLOSE_WAIT.as_millis()
+        );
     }
 }
 
@@ -356,6 +365,35 @@ mod tests {
         .await
         .expect("serve kept going with a dead writer");
         assert!(matches!(end, ServeEnd::Error(_)), "{end:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lag_close_reads_on_until_the_pages_close() {
+        // The page never answers: `feed` stays open and sends nothing.
+        let (_feed, incoming) = mpsc::unbounded_channel();
+        let (pushes, rx) = broadcast::channel(4);
+        for _ in 0..10 {
+            pushes
+                .send(Push::Drift {
+                    warnings: Vec::new(),
+                })
+                .unwrap();
+        }
+        let (_trigger, shutdown) = Shutdown::new();
+        let start = Instant::now();
+        let end = serve(
+            Loopback(incoming),
+            Arc::new(Unsupported),
+            rx,
+            &TIMINGS,
+            shutdown,
+        )
+        .await;
+        assert_eq!(end, ServeEnd::Lagged { skipped: 6 });
+        // Closing the socket with the page's Close still unread resets it on Windows, and the
+        // page never sees our Close: so the agent waits for it, as on shutdown.
+        let took = start.elapsed();
+        assert!(took >= CLOSE_WAIT, "{took:?}");
     }
 
     #[tokio::test(start_paused = true)]
