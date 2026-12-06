@@ -13,6 +13,7 @@ expression: "parse(&fixture(name), anchor)"
         kind: Line,
         text: "Starting mission:",
         truncated: false,
+        follows_dangling: false,
     },
     Entry {
         range: 28..69,
@@ -24,6 +25,7 @@ expression: "parse(&fixture(name), anchor)"
         kind: Line,
         text: " Mission file: error_generator",
         truncated: false,
+        follows_dangling: false,
     },
     Entry {
         range: 69..98,
@@ -35,6 +37,7 @@ expression: "parse(&fixture(name), anchor)"
         kind: Line,
         text: " Mission world: VR",
         truncated: false,
+        follows_dangling: false,
     },
     Entry {
         range: 98..188,
@@ -46,6 +49,7 @@ expression: "parse(&fixture(name), anchor)"
         kind: Line,
         text: " Mission directory: C:\\Users\\user\\Documents\\Arma 3\\missions\\error_generator.VR\\",
         truncated: false,
+        follows_dangling: false,
     },
     Entry {
         range: 188..512,
@@ -71,6 +75,7 @@ expression: "parse(&fixture(name), anchor)"
         ),
         text: "Error in expression < = 1;\nif (_a == 1) then {\ndiag_log str (_undefinedThing + 1);\n};\n>\n  Error position: <_undefinedThing + 1);\n};\n>\n  Error Undefined variable in expression: _undefinedthing\nFile C:\\Users\\user\\Documents\\Arma 3\\missions\\error_generator.VR\\e1_undefined.sqf..., line 4",
         truncated: false,
+        follows_dangling: false,
     },
     Entry {
         range: 512..781,
@@ -96,6 +101,7 @@ expression: "parse(&fixture(name), anchor)"
         ),
         text: "Error in expression <or.VR\\e4_syntax.sqf\"\n\nprivate _b = [1, 2;\ndiag_log str _b;\n>\n  Error position: <;\ndiag_log str _b;\n>\n  Error Missing ]\nFile C:\\Users\\user\\Documents\\Arma 3\\missions\\error_generator.VR\\e4_syntax.sqf..., line 2",
         truncated: false,
+        follows_dangling: false,
     },
     Entry {
         range: 781..1070,
@@ -121,6 +127,7 @@ expression: "parse(&fixture(name), anchor)"
         ),
         text: "Error in expression <r_generator.VR\\e5_suspend.sqf\"\n\nisNil {\nsleep 0.1;\n};\n>\n  Error position: <sleep 0.1;\n};\n>\n  Error Suspending not allowed in this context\nFile C:\\Users\\user\\Documents\\Arma 3\\missions\\error_generator.VR\\e5_suspend.sqf..., line 3",
         truncated: false,
+        follows_dangling: false,
     },
     Entry {
         range: 1070..1353,
@@ -146,6 +153,7 @@ expression: "parse(&fixture(name), anchor)"
         ),
         text: "Error in expression <or.VR\\e2_type.sqf\"\n\nprivate _s = \"text\" + 5;\ndiag_log _s;\n>\n  Error position: <+ 5;\ndiag_log _s;\n>\n  Error Generic error in expression\nFile C:\\Users\\user\\Documents\\Arma 3\\missions\\error_generator.VR\\e2_type.sqf..., line 2",
         truncated: false,
+        follows_dangling: false,
     },
     Entry {
         range: 1353..1382,
@@ -157,6 +165,7 @@ expression: "parse(&fixture(name), anchor)"
         kind: Line,
         text: "\"[1,2,scalar NaN]\"",
         truncated: false,
+        follows_dangling: false,
     },
     Entry {
         range: 1382..1728,
@@ -182,6 +191,7 @@ expression: "parse(&fixture(name), anchor)"
         ),
         text: "Error in expression <_multiline.sqf\"\n\nprivate _arr = [\n1,\n2,\n_missingVar + 3\n];\ndiag_log str _arr;\n>\n  Error position: <_missingVar + 3\n];\ndiag_log str _arr;\n>\n  Error Undefined variable in expression: _missingvar\nFile C:\\Users\\user\\Documents\\Arma 3\\missions\\error_generator.VR\\e3_multiline.sqf..., line 5",
         truncated: false,
+        follows_dangling: false,
     },
     Entry {
         range: 1728..2015,
@@ -207,6 +217,7 @@ expression: "parse(&fixture(name), anchor)"
         ),
         text: "Error in expression <ator.VR\\e6_fn.sqf\"\n\nparams [\"_n\"];\n_n * _notDefined\n>\n  Error position: <_notDefined\n>\n  Error Undefined variable in expression: _notdefined\nFile C:\\Users\\user\\Documents\\Arma 3\\missions\\error_generator.VR\\e6_fn.sqf..., line 3",
         truncated: false,
+        follows_dangling: false,
     },
     Entry {
         range: 2015..2305,
@@ -232,6 +243,7 @@ expression: "parse(&fixture(name), anchor)"
         ),
         text: "Error in expression <for \"_i\" from 1 to 50 do {\nprivate _r = _nope * _i;\n};\n>\n  Error position: <_nope * _i;\n};\n>\n  Error Undefined variable in expression: _nope\nFile C:\\Users\\user\\Documents\\Arma 3\\missions\\error_generator.VR\\e7_storm.sqf..., line 3",
         truncated: false,
+        follows_dangling: false,
     },
     Entry {
         range: 2305..2595,
@@ -257,6 +269,7 @@ expression: "parse(&fixture(name), anchor)"
         ),
         text: "Error in expression <for \"_i\" from 1 to 50 do {\nprivate _r = _nope * _i;\n};\n>\n  Error position: <_nope * _i;\n};\n>\n  Error Undefined variable in expression: _nope\nFile C:\\Users\\user\\Documents\\Arma 3\\missions\\error_generator.VR\\e7_storm.sqf..., line 3",
         truncated: false,
+        follows_dangling: false,
     },
     Entry {
         range: 2595..2883,
@@ -282,5 +295,6 @@ expression: "parse(&fixture(name), anchor)"
         ),
         text: "Error in expression <for \"_i\" from 1 to 50 do {\nprivate _r = _nope * _i;\n};\n>\n  Error position: <_nope * _i;\n};\n>\n  Error Undefined variable in expression: _nope\nFile C:\\Users\\user\\Documents\\Arma 3\\missions\\error_generator.VR\\e7_storm.sqf..., line 3",
         truncated: false,
+        follows_dangling: false,
     },
 ]

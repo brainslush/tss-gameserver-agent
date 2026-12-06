@@ -644,6 +644,7 @@ fn checkpoints_every_1024() {
             Some(Located::Dense {
                 offset: e[usize::try_from(i).unwrap()].range.start,
                 at: e[usize::try_from(i).unwrap()].at,
+                after_dangling: false,
             })
         );
     }

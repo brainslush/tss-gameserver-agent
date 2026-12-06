@@ -1110,7 +1110,202 @@ async fn raw_pages_past_a_nul_line() {
         }
         offset = next.unwrap();
     }
-    assert!(whole.ends_with("after the crash\r\n"));
+    // The line after one past the raw-line limit is masked: whether that one dangles (a
+    // password key at its end) is unknown.
+    assert!(
+        whole.ends_with("bytes cut]\r\n***\r\n"),
+        "{}",
+        &whole[whole.len() - 40..]
+    );
 }
 
 const HC1_DIR_FOR_RAW: &str = r"C:\Games\Arma3\A3MasterTSS\Servers\hc1";
+
+// ---- #15: a password value on the line after its key ----------------------------------------
+
+/// A made-up value, never a real password.
+const VALUE: &str = "hunter2";
+
+/// CRLF records with the value on the line after its key: as an entry's first line, as a
+/// continuation record, after a bare LF inside a record, and inside a script error's code.
+fn split_password(tag: &str) -> Vec<u8> {
+    format!(
+        " 1:00:00 {tag} config password =\r\n\
+         \x201:00:00 {VALUE}\r\n\
+         \x201:00:00 {tag} block password =\r\n\
+         {VALUE}\r\n\
+         \x201:00:00 {tag} soft password =\n{VALUE}\r\n\
+         \x201:00:00 Error in expression <_password =\n{VALUE}>\r\n\
+         \x201:00:00   Error position: <{tag}>\r\n\
+         \x201:00:00   Error Undefined variable in expression: _x\r\n\
+         \x201:00:00 {tag} after\r\n"
+    )
+    .into_bytes()
+}
+
+/// The response as sent, checked for the value.
+fn assert_masked(what: &str, response: &impl serde::Serialize) {
+    let json = serde_json::to_string(response).unwrap();
+    assert!(!json.contains(VALUE), "{what}: {json}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn split_password_is_masked_in_every_response() {
+    let mut s = setup_with(|h| {
+        h.append(&path(HC2_DIR, HC2_CURRENT), &split_password("old"))
+            .unwrap();
+    })
+    .await;
+    settle(&s.registry).await;
+    let log = hc2(HC2_CURRENT);
+    let file = path(HC2_DIR, HC2_CURRENT);
+    let mut bytes = Vec::new();
+    s.host
+        .open_shared(&file)
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .unwrap();
+    assert!(bytes.windows(VALUE.len()).any(|w| w == VALUE.as_bytes()));
+    // The value entry: the first entry that follows a dangling line.
+    let value_index = EntryParser::new(name_time(HC2_CURRENT))
+        .feed(&bytes)
+        .iter()
+        .position(|e| e.follows_dangling)
+        .unwrap() as u64;
+    let value_offset = bytes
+        .windows(VALUE.len() + 9)
+        .position(|w| w == format!(" 1:00:00 {VALUE}").as_bytes())
+        .unwrap() as u64;
+
+    let sub = tail(&s, log.clone()).await;
+    for sparse in [false, true] {
+        if sparse {
+            s.registry.set_memory_cap(0);
+            assert!(s.registry.slots().iter().all(|slot| slot.sparse));
+        }
+        assert_requests_masked(&s, &log, sparse, value_index, value_offset).await;
+    }
+
+    // Tail pushes: the same records appended live, then one more line to finish them.
+    s.host.append(&file, &split_password("new")).unwrap();
+    s.host.append(&file, b" 1:00:00 closing\r\n").unwrap();
+    let mut pushed = Vec::new();
+    while !pushed.iter().any(|e: &Entry| e.text == "new after") {
+        let (got, _) = tailed(&mut s.rx, sub, 1).await;
+        pushed.extend(got);
+    }
+    assert!(pushed.iter().any(|e| e.text == "***"), "{pushed:?}");
+    assert_masked("tail", &pushed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn dangling_chain_and_tail_resume() {
+    let mut s = setup().await;
+    settle(&s.registry).await;
+    let file = path(HC2_DIR, HC2_CURRENT);
+    let sub = tail(&s, hc2(HC2_CURRENT)).await;
+    // The key is the last line of one tick: it finishes the fixture's open entry.
+    s.host
+        .append(&file, b" 1:00:00 chain password =\r\n")
+        .unwrap();
+    let (first, _) = tailed(&mut s.rx, sub, 1).await;
+    assert!(first.iter().all(|e| !e.text.contains("chain")), "{first:?}");
+    // The value arrives in the next tick, behind a second dangling line.
+    s.host
+        .append(
+            &file,
+            format!(" 1:00:00 password =\r\n 1:00:00 {VALUE}\r\n 1:00:00 done\r\n 1:00:00 x\r\n")
+                .as_bytes(),
+        )
+        .unwrap();
+    let (got, _) = tailed(&mut s.rx, sub, 4).await;
+    let texts: Vec<&str> = got.iter().map(|e| e.text.as_str()).collect();
+    assert_eq!(texts, ["chain password =***", "***", "***", "done"]);
+    assert_masked("tail", &got);
+}
+
+/// Timeline, Expand at the value entry, Search for the value, Problems and Raw (from the
+/// start and from the value line) of `log`: none holds the value.
+async fn assert_requests_masked(
+    s: &Setup,
+    log: &LogRef,
+    sparse: bool,
+    value_index: u64,
+    value_offset: u64,
+) {
+    let what = |kind: &str| format!("{kind} (sparse: {sparse})");
+    let mut cursor = None;
+    let mut rows = Vec::new();
+    loop {
+        let timeline = s
+            .ask(Request::Timeline {
+                log: log.clone(),
+                filter: Filter::default(),
+                page: page(cursor, 500),
+            })
+            .await;
+        assert_masked(&what("timeline"), &timeline);
+        let Response::Timeline { page } = timeline else {
+            panic!("{timeline:?}");
+        };
+        rows.extend(page.rows);
+        cursor = page.next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert!(
+        serde_json::to_string(&rows).unwrap().contains("\"***\""),
+        "{rows:?}"
+    );
+    let expand = s
+        .ask(Request::Expand {
+            log: log.clone(),
+            first_index: value_index,
+            last_index: None,
+            page: page(None, 10),
+        })
+        .await;
+    assert!(
+        serde_json::to_string(&expand).unwrap().contains("\"***\""),
+        "{expand:?}"
+    );
+    assert_masked(&what("expand"), &expand);
+    let search = s
+        .ask(Request::Search {
+            log: log.clone(),
+            query: literal(VALUE),
+            filter: Filter::default(),
+            page: page(None, 10),
+        })
+        .await;
+    assert_eq!(hits(search.clone()).0, Vec::<Entry>::new());
+    assert_masked(&what("search"), &search);
+    let problems = s
+        .ask(Request::Problems {
+            log: log.clone(),
+            filter: Filter::default(),
+        })
+        .await;
+    assert!(
+        matches!(&problems, Response::Problems { groups, .. } if !groups.is_empty()),
+        "{problems:?}"
+    );
+    assert_masked(&what("problems"), &problems);
+    for offset in [0, value_offset] {
+        let raw = s
+            .ask(Request::Raw {
+                log: log.clone(),
+                offset,
+                len: 1024 * 1024,
+            })
+            .await;
+        let Response::Raw { text, .. } = &raw else {
+            panic!("not raw: {raw:?}");
+        };
+        if offset == value_offset {
+            assert!(text.starts_with("***\r\n"), "{text}");
+        }
+        assert_masked(&what("raw"), &raw);
+    }
+}

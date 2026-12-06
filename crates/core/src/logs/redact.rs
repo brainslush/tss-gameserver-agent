@@ -1,4 +1,8 @@
 //! The redaction safety net: password values never leave the agent.
+//!
+//! A *line* is text between LF bytes. Each line is redacted on its own, and a line right
+//! after a [`dangling`] one (a password key with its value on the next line) is masked whole:
+//! [`LineMasker`] carries that state from line to line.
 
 use std::borrow::Cow;
 use std::sync::LazyLock;
@@ -17,6 +21,68 @@ static COMMAND_LINE: LazyLock<Option<Regex>> =
 static ASSIGNMENT: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r#"(?i)(^|[^\w-])(\w*password\w*\s*=\s*)(?:"[^"\n]*"?|[^;\n]*)"#).ok()
 });
+
+/// A password key at the end of a line with nothing after it: `<key> =` for a key containing
+/// `password` (not a command-line option), or `-password=`. Trailing white space is ignored.
+static DANGLING: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?i)(?:(?:^|[^\w-])\w*password\w*\s*=|-password=)\s*$").ok());
+
+/// Whether the **unmasked** `line` ends with a password key and an empty value, so the value
+/// may be on the next line: `password =`, `serverCommandPassword=`, `x -password=` (any
+/// case; trailing spaces and a CR ignored). Checked before [`redact`], which turns
+/// `password =` into `password =***`.
+#[must_use]
+pub fn dangling(line: &str) -> bool {
+    if !may_hold_password(line) {
+        return false;
+    }
+    // Never let a value through unchecked: without the regex, every line dangles.
+    DANGLING.as_ref().is_none_or(|r| r.is_match(line))
+}
+
+/// Redacts lines in order, masking a line whole (`***`) when the one before it was
+/// [`dangling`]. A dangling line that is itself masked still masks the next one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LineMasker {
+    after_dangling: bool,
+}
+
+impl LineMasker {
+    /// A masker whose previous line was dangling when `after_dangling` is set.
+    #[must_use]
+    pub fn new(after_dangling: bool) -> Self {
+        Self { after_dangling }
+    }
+
+    /// One line (no LF in it): `***` after a dangling line, else [`redact`]ed.
+    pub fn line<'a>(&mut self, raw: &'a str) -> Cow<'a, str> {
+        let masked = if self.after_dangling {
+            Cow::Borrowed("***")
+        } else {
+            redact(raw)
+        };
+        self.after_dangling = dangling(raw);
+        masked
+    }
+
+    /// `raw` split at each `\n`, every part masked by [`line`](Self::line), joined again.
+    pub fn text(&mut self, raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len());
+        for (i, line) in raw.split('\n').enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            out.push_str(&self.line(line));
+        }
+        out
+    }
+
+    /// Whether the last line seen was dangling: the next line will be masked.
+    #[must_use]
+    pub fn after_dangling(&self) -> bool {
+        self.after_dangling
+    }
+}
 
 /// `text` with every password value replaced by `***`: `-password=***` on command lines,
 /// and `<key> = ***` for any key containing `password` (any case). Idempotent. Text without
@@ -111,6 +177,43 @@ mod tests {
     }
 
     #[test]
+    fn dangling_detects_empty_values() {
+        for line in [
+            "password =",
+            "serverCommandPassword=  ",
+            "password =\r",
+            "x -password=",
+        ] {
+            assert!(dangling(line), "{line:?}");
+        }
+        for line in ["password = x", r#"password = """#, "no key here"] {
+            assert!(!dangling(line), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn masker_masks_the_line_after_and_chains() {
+        let mut m = LineMasker::new(false);
+        let out: Vec<String> = ["password =", "hunter2", "ok"]
+            .iter()
+            .map(|l| m.line(l).into_owned())
+            .collect();
+        assert_eq!(out, ["password =***", "***", "ok"]);
+        assert!(!m.after_dangling());
+        let mut m = LineMasker::new(false);
+        let out: Vec<String> = ["password =", "password =", "hunter2"]
+            .iter()
+            .map(|l| m.line(l).into_owned())
+            .collect();
+        assert_eq!(out[2], "***");
+        assert_eq!(LineMasker::new(true).line("hunter2"), "***");
+        assert_eq!(
+            LineMasker::new(false).text("a\npassword =\nhunter2\nb"),
+            "a\npassword =***\n***\nb"
+        );
+    }
+
+    #[test]
     fn unicode_case_folding_still_redacts() {
         assert_eq!(redact("-paſſword=hunter2 x"), "-paſſword=*** x");
     }
@@ -135,6 +238,12 @@ mod tests {
         fn no_password_value_survives(v in "[a-z0-9]{6,20}") {
             let out = redact(&format!("a -password={v} b; password = {v};")).into_owned();
             prop_assert!(!out.contains(&v));
+        }
+
+        #[test]
+        fn no_value_after_a_dangling_line_survives(v in "[a-z0-9]{6,12}") {
+            let out = LineMasker::new(false).text(&format!("password =\n{v}"));
+            prop_assert!(!out.contains(&v), "{}", out);
         }
 
         #[test]

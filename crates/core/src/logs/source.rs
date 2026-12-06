@@ -5,11 +5,11 @@
 use std::fmt::Write as _;
 use std::io;
 
-use memchr::memchr;
+use memchr::{memchr, memrchr};
 
 use super::entry::Entry;
 use super::reader::{EntryParser, ResumePoint};
-use super::redact::redact;
+use super::redact::{LineMasker, dangling};
 use crate::patterns::{CHECKPOINT_EVERY, Located};
 use crate::time::LocalSecs;
 
@@ -229,7 +229,19 @@ pub fn read_entries(
 /// index of the entry there (`from_index` itself, or its checkpoint's when sparse).
 pub(crate) fn resume_at(at: Located, from_index: u64, crlf: bool) -> (ResumePoint, u64) {
     match at {
-        Located::Dense { offset, at } => (ResumePoint { offset, at, crlf }, from_index),
+        Located::Dense {
+            offset,
+            at,
+            after_dangling,
+        } => (
+            ResumePoint {
+                offset,
+                at,
+                crlf,
+                after_dangling,
+            },
+            from_index,
+        ),
         Located::Sparse {
             from,
             from_index: checkpoint,
@@ -288,6 +300,11 @@ pub struct RawChunk {
 /// The whole lines starting in `[offset, offset + len)`, each redacted as a whole, its line
 /// end kept.
 ///
+/// - A line is text between LF bytes. A line right after a
+///   [`dangling`](super::redact::dangling) one is masked whole (`***`), and so is a line
+///   after one past [`RAW_LINE_MAX`] bytes (its end, and so whether it dangles, is not
+///   kept). At `offset` the line before is read back, at most that far, so a chunk masks as
+///   a read from the start would.
 /// - A range starting mid-line skips to the next line start: only 0 or a previous `next`
 ///   are meaningful offsets.
 /// - A line that starts in the range is read to its end, however far: a password is never
@@ -315,13 +332,14 @@ pub fn read_raw(
     if pos > 0 && window.at(src, pos - 1)?.first() != Some(&b'\n') {
         pos = window.skip_line(src, pos)?;
     }
+    let mut masker = LineMasker::new(pos > 0 && previous_masks(src, pos)?);
     let end = offset.saturating_add(u64::from(len));
     let mut text = String::new();
     let mut used = 0;
     let mut first = true;
     let mut eof = pos >= file_len;
     while pos < end && pos < file_len {
-        let (line, next, ended) = window.line(src, pos)?;
+        let (line, next, ended) = window.line(src, pos, &mut masker)?;
         let size = escaped_len(&line);
         if !first && used + size > budget {
             break;
@@ -342,6 +360,37 @@ pub fn read_raw(
         next: pos,
         eof,
     })
+}
+
+/// Whether the line ending right before `pos` (a line start, not 0) masks the next: it
+/// dangles, or it is longer than [`RAW_LINE_MAX`] (its CR not counted). Reads back at most
+/// that far, in growing steps: most lines are short.
+fn previous_masks(src: &mut impl ByteSource, pos: u64) -> io::Result<bool> {
+    // The previous line's bytes end at its LF, `pos - 1`; its CR is allowed past the limit.
+    let end = pos - 1;
+    let bound = end.min(RAW_LINE_MAX as u64 + 2);
+    let mut size = FIRST_READ as u64;
+    loop {
+        let n = size.min(bound);
+        let mut buf = vec![0; usize::try_from(n).unwrap_or(usize::MAX)];
+        let got = read_full(src, end - n, &mut buf)?;
+        if got < buf.len() {
+            // The file shrank under the read: nothing is known.
+            return Ok(true);
+        }
+        let line = match memrchr(b'\n', &buf) {
+            Some(i) => &buf[i + 1..],
+            None if n == end => &buf[..],
+            None if n < bound => {
+                size = size.saturating_mul(2);
+                continue;
+            }
+            // Past the limit without its start.
+            None => return Ok(true),
+        };
+        let content = line.strip_suffix(b"\r").unwrap_or(line);
+        return Ok(content.len() > RAW_LINE_MAX || dangling(&String::from_utf8_lossy(content)));
+    }
 }
 
 /// How many bytes `c` takes in a JSON string (as `serde_json` writes it).
@@ -408,9 +457,14 @@ impl Window {
         }
     }
 
-    /// The line starting at `pos`, redacted and cut, with its end; where the next starts;
-    /// and whether it has a line end.
-    fn line(&mut self, src: &mut impl ByteSource, pos: u64) -> io::Result<(String, u64, bool)> {
+    /// The line starting at `pos`, masked by `masker` and cut, with its end; where the next
+    /// starts; and whether it has a line end.
+    fn line(
+        &mut self,
+        src: &mut impl ByteSource,
+        pos: u64,
+        masker: &mut LineMasker,
+    ) -> io::Result<(String, u64, bool)> {
         let mut content = Vec::new();
         let mut cut = 0u64;
         let mut at = pos;
@@ -451,8 +505,12 @@ impl Window {
         } else {
             ""
         };
-        let mut text = redact(&String::from_utf8_lossy(&content)).into_owned();
-        // Redacted first, then cut: a mask is never undone, only shortened.
+        let mut text = masker.line(&String::from_utf8_lossy(&content)).into_owned();
+        if cut > 0 {
+            // Its end is not kept: whether it dangles is unknown.
+            *masker = LineMasker::new(true);
+        }
+        // Masked first, then cut: a mask is never undone, only shortened.
         let kept = escaped_prefix(&text, RAW_LINE_MAX);
         cut += (text.len() - kept) as u64;
         text.truncate(kept);

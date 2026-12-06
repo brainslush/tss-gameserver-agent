@@ -106,8 +106,13 @@ pub enum Located {
     /// The entry starts at `offset`; a parse resumed there with `at` as its anchor dates the
     /// entries as the first parse did. `at` is the entry's time, except for the first entry,
     /// where it is the anchor the file was read with (an undated header has no time of its
-    /// own, but dates the short timestamps after it).
-    Dense { offset: u64, at: Option<LocalSecs> },
+    /// own, but dates the short timestamps after it). `after_dangling`: the line before the
+    /// entry was dangling, so the parse starts masking.
+    Dense {
+        offset: u64,
+        at: Option<LocalSecs>,
+        after_dangling: bool,
+    },
     /// The entry is found by resuming the parser at `from`, the entry `from_index`, and
     /// parsing on.
     Sparse { from: ResumePoint, from_index: u64 },
@@ -222,6 +227,8 @@ pub struct FileIndex {
     times: Vec<Option<LocalSecs>>,
     /// The resume point of entry `k * CHECKPOINT_EVERY`, per `k`.
     checkpoints: Vec<ResumePoint>,
+    /// The entries that follow a dangling line, ascending. Rare, so kept in sparse mode too.
+    after_dangling: Vec<u64>,
     /// Per group id.
     stats: Vec<Stats>,
     /// The pattern milestones, by entry index, ascending.
@@ -247,6 +254,7 @@ impl FileIndex {
             groups: Vec::new(),
             times: Vec::new(),
             checkpoints: Vec::new(),
+            after_dangling: Vec::new(),
             stats: Vec::new(),
             milestones: Vec::new(),
             memory_bytes: config.memory_bytes(),
@@ -276,6 +284,9 @@ impl FileIndex {
             }
             self.stats[g].add(index, entry, &classified);
             self.groups.push(classified.group);
+            if entry.follows_dangling {
+                self.after_dangling.push(index);
+            }
             if let Some(m) = milestone(entry) {
                 self.milestones.push((index, m));
             }
@@ -311,6 +322,7 @@ impl FileIndex {
         self.groups.shrink_to_fit();
         self.times.shrink_to_fit();
         self.checkpoints.shrink_to_fit();
+        self.after_dangling.shrink_to_fit();
         self.milestones.shrink_to_fit();
     }
 
@@ -400,6 +412,7 @@ impl FileIndex {
         Some(Located::Dense {
             offset: *self.offsets.get(i)?,
             at,
+            after_dangling: self.after_dangling.binary_search(&index).is_ok(),
         })
     }
 
@@ -450,6 +463,7 @@ impl FileIndex {
     fn fixed_bytes(&self) -> usize {
         size_of::<Self>()
             + self.checkpoints.capacity() * size_of::<ResumePoint>()
+            + self.after_dangling.capacity() * size_of::<u64>()
             + self.milestones.capacity() * size_of::<(u64, Milestone)>()
             + self.stats.capacity() * size_of::<Stats>()
             + self.stats.iter().map(Stats::approx_bytes).sum::<usize>()

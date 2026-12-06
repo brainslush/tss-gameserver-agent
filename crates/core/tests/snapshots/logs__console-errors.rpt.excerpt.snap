@@ -13,6 +13,7 @@ expression: "parse(&fixture(name), anchor)"
         kind: Line,
         text: "Setting invalid pitch 0.0000 for L Charlie 3-2:11 REMOTE",
         truncated: false,
+        follows_dangling: false,
     },
     Entry {
         range: 67..134,
@@ -24,6 +25,7 @@ expression: "parse(&fixture(name), anchor)"
         kind: Line,
         text: "Setting invalid pitch 0.0000 for L Charlie 3-2:12 REMOTE",
         truncated: false,
+        follows_dangling: false,
     },
     Entry {
         range: 134..366,
@@ -45,6 +47,7 @@ expression: "parse(&fixture(name), anchor)"
         ),
         text: "Error in expression <\"R Alpha 1-3:2 (Player1)\" assignCurator cur; cur addCuratorEditabl>\n  Error position: <assignCurator cur; cur addCuratorEditabl>\n  Error assigncurator: Type String, expected Object",
         truncated: false,
+        follows_dangling: false,
     },
     Entry {
         range: 366..414,
@@ -56,6 +59,7 @@ expression: "parse(&fixture(name), anchor)"
         kind: Line,
         text: "String STR_EVAL_MISSING_ARG not found",
         truncated: false,
+        follows_dangling: false,
     },
     Entry {
         range: 414..509,
@@ -77,6 +81,7 @@ expression: "parse(&fixture(name), anchor)"
         ),
         text: "Error in expression <allplayers #>\n  Error position: <>\n  Error ",
         truncated: false,
+        follows_dangling: false,
     },
     Entry {
         range: 509..604,
@@ -98,6 +103,7 @@ expression: "parse(&fixture(name), anchor)"
         ),
         text: "Error in expression <allplayers #>\n  Error position: <>\n  Error ",
         truncated: false,
+        follows_dangling: false,
     },
     Entry {
         range: 604..652,
@@ -109,6 +115,7 @@ expression: "parse(&fixture(name), anchor)"
         kind: Line,
         text: "String STR_EVAL_MISSING_ARG not found",
         truncated: false,
+        follows_dangling: false,
     },
     Entry {
         range: 652..747,
@@ -130,6 +137,7 @@ expression: "parse(&fixture(name), anchor)"
         ),
         text: "Error in expression <allplayers #>\n  Error position: <>\n  Error ",
         truncated: false,
+        follows_dangling: false,
     },
     Entry {
         range: 747..795,
@@ -141,6 +149,7 @@ expression: "parse(&fixture(name), anchor)"
         kind: Line,
         text: "String STR_EVAL_MISSING_ARG not found",
         truncated: false,
+        follows_dangling: false,
     },
     Entry {
         range: 795..884,
@@ -162,6 +171,7 @@ expression: "parse(&fixture(name), anchor)"
         ),
         text: "Error in expression <getpos>\n  Error position: <>\n  Error ",
         truncated: false,
+        follows_dangling: false,
     },
     Entry {
         range: 884..1000,
@@ -183,6 +193,7 @@ expression: "parse(&fixture(name), anchor)"
         ),
         text: "Error in expression <nearestTerrainObjects [5>\n  Error position: <>\n  Error Missing ]",
         truncated: false,
+        follows_dangling: false,
     },
     Entry {
         range: 1000..1182,
@@ -204,5 +215,6 @@ expression: "parse(&fixture(name), anchor)"
         ),
         text: "Error in expression <nearestTerrainObjects [6317, 5035]>\n  Error position: <nearestTerrainObjects [6317, 5035]>\n  Error 2 elements provided, 3 expected",
         truncated: false,
+        follows_dangling: false,
     },
 ]

@@ -20,6 +20,9 @@ pub struct Entry {
     pub text: String,
     /// `text` was cut at [`MAX_TEXT`].
     pub truncated: bool,
+    /// The line before the entry's first byte was
+    /// [`dangling`](super::redact::dangling): its first line is masked whole.
+    pub follows_dangling: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
