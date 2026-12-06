@@ -29,6 +29,9 @@ const WRITE_BITS: u32 =
 /// Anything that can't be understood counts as readable: an ACE that doesn't parse is
 /// reported by its text, an ACE of an unknown type counts as an allow ACE, and an unknown
 /// rights code is treated as read access.
+///
+/// Inherit-only ACEs (flags with `IO`) are skipped: they grant nothing on the object itself,
+/// only on children created below it.
 #[must_use]
 pub fn readers_outside(dacl_sddl: &str, allowed: &[&str]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -43,7 +46,8 @@ pub fn readers_outside(dacl_sddl: &str, allowed: &[&str]) -> Vec<String> {
 /// The trustees (as written) outside `allowed` that can change the file or its descriptor:
 /// those of allow ACEs with write, append, write EA or attributes, delete, delete child,
 /// `WRITE_DAC`, `WRITE_OWNER`, `GENERIC_WRITE` or `GENERIC_ALL` rights. Each is listed
-/// once, in order. The owner is not reported.
+/// once, in order. The owner is not reported. Inherit-only ACEs (flags with `IO`) are
+/// skipped, as they grant nothing on the object itself.
 ///
 /// As in [`readers_outside`], anything that can't be understood counts as a writer, and a
 /// missing or null DACL is reported.
@@ -53,7 +57,8 @@ pub fn writers_outside(dacl_sddl: &str, allowed: &[&str]) -> Vec<String> {
 }
 
 /// Appends to `out` the trustees outside `allowed` that hold any of `bits` through an ACE
-/// not of a [`NON_GRANTING_TYPES`] type; `[NO_DACL]` instead when there is no DACL.
+/// not of a [`NON_GRANTING_TYPES`] type and not inherit-only (`IO`); `[NO_DACL]` instead
+/// when there is no DACL.
 fn holders_outside(
     dacl_sddl: &str,
     allowed: &[&str],
@@ -70,10 +75,11 @@ fn holders_outside(
     }
     for ace in aces(&dacl[flags_end..]) {
         let holder = match ace.split(';').collect::<Vec<_>>().as_slice() {
-            [kind, _flags, rights, _object, _inherit, sid, ..] => {
-                (!NON_GRANTING_TYPES.contains(kind) && grants(rights, bits))
-                    .then(|| (*sid).to_owned())
-            }
+            [kind, flags, rights, _object, _inherit, sid, ..] => (!NON_GRANTING_TYPES
+                .contains(kind)
+                && !flag_set(flags).contains("IO")
+                && grants(rights, bits))
+            .then(|| (*sid).to_owned()),
             _ => Some(format!("unparsed ACE ({ace})")),
         };
         if let Some(holder) = holder
@@ -627,6 +633,34 @@ mod tests {
             ["WD", "AU"]
         );
         assert_eq!(writers_outside("D:NO_ACCESS_CONTROL", &[]).len(), 1);
+    }
+
+    /// A Program Files subdirectory's DACL from a fresh Windows install: everything inherited,
+    /// the `IO` (inherit-only) ACEs granting nothing on the folder itself.
+    const PROGRAM_FILES_SUBDIR: &str = "D:(A;OICIIOID;GA;;;CO)(A;OICIID;FA;;;SY)(A;OICIIOID;GA;;;SY)(A;OICIID;FA;;;BA)(A;OICIIOID;GA;;;BA)(A;OICIID;0x1200a9;;;BU)(A;OICIIOID;GXGR;;;BU)(A;CIID;FA;;;S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464)(A;CIIOID;GA;;;S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464)(A;OICIID;0x1200a9;;;AC)(A;OICIIOID;GXGR;;;AC)";
+    const PROGRAM_FILES_WRITERS: &[&str] = &[
+        "BA",
+        "SY",
+        "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+    ];
+
+    #[test]
+    fn writers_outside_skips_inherit_only_aces() {
+        assert_eq!(
+            writers_outside(PROGRAM_FILES_SUBDIR, PROGRAM_FILES_WRITERS),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn writers_outside_reports_an_added_users_write() {
+        assert_eq!(
+            writers_outside(
+                &format!("{PROGRAM_FILES_SUBDIR}(A;OICI;0x1301bf;;;BU)"),
+                PROGRAM_FILES_WRITERS
+            ),
+            ["BU"]
+        );
     }
 
     proptest! {

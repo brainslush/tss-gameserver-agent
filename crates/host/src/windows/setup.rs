@@ -19,6 +19,11 @@ const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
 const ERROR_SERVICE_CANNOT_ACCEPT_CTRL: i32 = 1061;
 const ERROR_SERVICE_NOT_ACTIVE: i32 = 1062;
 
+/// The access `create` and `update` open the service with. `CHANGE_CONFIG` for the
+/// configuration, and `START` because `ChangeServiceConfig2(SERVICE_CONFIG_FAILURE_ACTIONS)`
+/// is denied without it whenever an action is `SC_ACTION_RESTART`, which all of ours are.
+const CONFIG_ACCESS: ServiceAccess = ServiceAccess::CHANGE_CONFIG.union(ServiceAccess::START);
+
 /// How often [`ServiceSetup::stop`] looks at the state while waiting.
 const POLL: Duration = Duration::from_millis(250);
 
@@ -123,21 +128,24 @@ impl ServiceSetup for WindowsSetup {
     fn create(&self, name: &str, spec: &ServiceSpec) -> io::Result<()> {
         let service =
             manager(ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)?
-                .create_service(&info(name, spec), ServiceAccess::CHANGE_CONFIG)
+                .create_service(&info(name, spec), CONFIG_ACCESS)
                 .map_err(io_error)?;
         configure(&service, spec)
     }
 
     fn update(&self, name: &str, spec: &ServiceSpec) -> io::Result<()> {
-        let service = open(name, ServiceAccess::CHANGE_CONFIG)?;
+        let service = open(name, CONFIG_ACCESS)?;
         service.change_config(&info(name, spec)).map_err(io_error)?;
         configure(&service, spec)
     }
 
     fn delete(&self, name: &str) -> io::Result<()> {
-        open(name, ServiceAccess::DELETE)?
-            .delete()
-            .map_err(io_error)
+        let service = match open(name, ServiceAccess::DELETE) {
+            Ok(service) => service,
+            Err(e) if e.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        service.delete().map_err(io_error)
     }
 
     fn start(&self, name: &str) -> io::Result<()> {
@@ -147,7 +155,12 @@ impl ServiceSetup for WindowsSetup {
     }
 
     fn stop(&self, name: &str, wait: Duration) -> io::Result<()> {
-        let service = open(name, ServiceAccess::STOP | ServiceAccess::QUERY_STATUS)?;
+        let service = match open(name, ServiceAccess::STOP | ServiceAccess::QUERY_STATUS) {
+            Ok(service) => service,
+            // Not installed: nothing runs, so `uninstall` can be run again.
+            Err(e) if e.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST) => return Ok(()),
+            Err(e) => return Err(e),
+        };
         match service.stop() {
             Ok(_) => {}
             // Already stopped, or already stopping (no control accepted while pending).
@@ -173,5 +186,16 @@ impl ServiceSetup for WindowsSetup {
             }
             std::thread::sleep(POLL.min(wait.saturating_sub(elapsed)));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_access_can_set_restart_actions() {
+        assert!(CONFIG_ACCESS.contains(ServiceAccess::CHANGE_CONFIG));
+        assert!(CONFIG_ACCESS.contains(ServiceAccess::START));
     }
 }

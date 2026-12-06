@@ -217,6 +217,8 @@ fn setup_create_update_query_delete() {
     remove(NAME);
     let _removed = Removed(NAME);
     let setup = WindowsSetup::new();
+    // Deleting only marks it; `create` fails with 1072 until the entry is gone.
+    wait_until(setup, NAME, Duration::from_secs(10), Option::is_none);
     let exe = test_service_exe();
     let spec = ServiceSpec {
         binary: exe.clone(),
@@ -306,4 +308,8 @@ fn setup_create_update_query_delete() {
     setup.delete(NAME).unwrap();
     // The entry goes once the last handle closes; give the service manager a moment.
     wait_until(setup, NAME, Duration::from_secs(10), Option::is_none);
+
+    // `uninstall` can run again: a missing service counts as stopped and deleted.
+    setup.stop(NAME, Duration::from_secs(1)).unwrap();
+    setup.delete(NAME).unwrap();
 }

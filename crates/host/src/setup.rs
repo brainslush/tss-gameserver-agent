@@ -60,9 +60,10 @@ pub trait ServiceSetup {
     fn update(&self, name: &str, spec: &ServiceSpec) -> io::Result<()>;
 
     /// Marks the service for deletion; it goes once it is stopped and no handle is open.
+    /// A service that doesn't exist counts as deleted (`Ok`), so `uninstall` can be rerun.
     ///
     /// # Errors
-    /// When it doesn't exist or can't be deleted.
+    /// When it can't be opened or deleted.
     fn delete(&self, name: &str) -> io::Result<()>;
 
     /// Asks the service manager to start it; doesn't wait for `Running`.
@@ -72,7 +73,8 @@ pub trait ServiceSetup {
     fn start(&self, name: &str) -> io::Result<()>;
 
     /// Asks to stop, then waits up to `wait` for Stopped; `TimedOut` otherwise. A service
-    /// that isn't running counts as stopped.
+    /// that isn't running counts as stopped, and so does one that doesn't exist (`Ok`, so
+    /// `uninstall` can be rerun).
     ///
     /// # Errors
     /// `TimedOut` as above, or when it can't be stopped or queried.
