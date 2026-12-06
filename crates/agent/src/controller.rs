@@ -12,6 +12,7 @@ use agent_core::control::{
 };
 use agent_core::state::Scm;
 use agent_core::topology::Topology;
+use agent_core::{Allowlist, Config};
 use agent_host::{Clock, HostBackend, HostError};
 use agent_protocol::{
     Actor, ControlError, OperationResult, OperationStep, Push, Response, RunState, ServiceId,
@@ -38,11 +39,12 @@ struct ControlState {
 pub struct Controller<H: HostBackend> {
     host: Arc<H>,
     topo: Arc<Topology>,
+    allowlist: Allowlist,
     limits: RateLimits,
     clock: Arc<dyn Clock>,
     monitor: MonitorHandle,
     pushes: broadcast::Sender<Push>,
-    audit: AuditLog,
+    audit: Arc<AuditLog>,
     state: Mutex<ControlState>,
 }
 
@@ -82,20 +84,22 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 }
 
 impl<H: HostBackend + 'static> Controller<H> {
+    /// A controller under `config`'s allowlist and rate limits.
     #[must_use]
     pub fn new(
         host: Arc<H>,
         topo: Arc<Topology>,
-        limits: RateLimits,
+        config: &Config,
         clock: Arc<dyn Clock>,
         monitor: MonitorHandle,
         pushes: broadcast::Sender<Push>,
-        audit: AuditLog,
+        audit: Arc<AuditLog>,
     ) -> Arc<Self> {
         Arc::new(Self {
             host,
             topo,
-            limits,
+            allowlist: config.allowlist().clone(),
+            limits: config.rate_limits(),
             clock,
             monitor,
             pushes,
@@ -127,9 +131,10 @@ impl<H: HostBackend + 'static> Controller<H> {
 
     /// Checks the rules; on success the touched services are busy until the guard drops.
     async fn admit(self: &Arc<Self>, op: &Op) -> Result<(Admitted, BusyGuard<H>), ControlError> {
-        let admitted = {
+        let (admitted, at) = {
             let mut state = self.lock();
-            state.window.prune(self.clock.now());
+            let at = self.clock.now();
+            state.window.prune(at);
             let current = self
                 .monitor
                 .table()
@@ -141,14 +146,17 @@ impl<H: HostBackend + 'static> Controller<H> {
             let admitted = admit(
                 op,
                 &self.topo,
+                &self.allowlist,
                 self.limits,
                 &state.window,
                 &state.busy,
                 &current,
             )?;
-            // Reserve now, so a request arriving during the port check below is Busy.
+            // Reserve and count now, so a request arriving during the port check below is
+            // Busy, or sees this one against the rate limits.
             state.busy.extend(admitted.touched.iter().cloned());
-            admitted
+            state.window.record(at, &admitted.touched);
+            (admitted, at)
         };
         let guard = BusyGuard {
             controller: Arc::clone(self),
@@ -156,19 +164,19 @@ impl<H: HostBackend + 'static> Controller<H> {
         };
         if let Some(port) = admitted.port_check {
             let host = Arc::clone(&self.host);
-            match blocking(move || host.udp_port_in_use(port)).await {
-                Ok(false) => {}
-                Ok(true) => return Err(ControlError::PortInUse { port }),
-                Err(e) => {
-                    return Err(ControlError::Failed {
-                        message: e.to_string(),
-                    });
-                }
+            let rejected = match blocking(move || host.udp_port_in_use(port)).await {
+                Ok(false) => None,
+                Ok(true) => Some(ControlError::PortInUse { port }),
+                Err(e) => Some(ControlError::Failed {
+                    message: e.to_string(),
+                }),
+            };
+            if let Some(error) = rejected {
+                // Not accepted after all: it doesn't count against the limits.
+                self.lock().window.forget(at, &admitted.touched);
+                return Err(error);
             }
         }
-        self.lock()
-            .window
-            .record(self.clock.now(), &admitted.touched);
         Ok((admitted, guard))
     }
 

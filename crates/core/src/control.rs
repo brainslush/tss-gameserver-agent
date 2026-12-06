@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime};
 
 use agent_protocol::{Action, ControlError, InstanceId, OperationAction, ServiceId, Target};
 
+use crate::Allowlist;
 use crate::config::RateLimits;
 use crate::state::Scm;
 use crate::topology::Topology;
@@ -80,6 +81,19 @@ impl RateWindow {
     pub fn record(&mut self, now: SystemTime, services: &[ServiceId]) {
         self.accepted
             .extend(services.iter().map(|s| (now, s.clone())));
+    }
+
+    /// Removes exactly what `record(at, services)` added: one entry per service.
+    pub fn forget(&mut self, at: SystemTime, services: &[ServiceId]) {
+        for service in services {
+            if let Some(i) = self
+                .accepted
+                .iter()
+                .rposition(|(t, s)| *t == at && s == service)
+            {
+                self.accepted.remove(i);
+            }
+        }
     }
 
     /// Forgets what was accepted more than a minute before `now`.
@@ -162,21 +176,39 @@ fn port_of(topo: &Topology, server: &ServiceId) -> Result<u16, ControlError> {
 
 /// Checks a request against the rules, in the spec's order, and plans its steps.
 ///
+/// A service the topology knows but `allowlist` doesn't permit is not allowed: the topology
+/// is built only from allowed services, and this checks it again on every request.
+///
 /// # Errors
 /// The first rule the request breaks.
 pub fn admit(
     op: &Op,
     topo: &Topology,
+    allowlist: &Allowlist,
     limits: RateLimits,
     window: &RateWindow,
     busy: &BTreeSet<ServiceId>,
     current: &BTreeMap<ServiceId, Current>,
 ) -> Result<Admitted, ControlError> {
+    let allowed = |s: &ServiceId| {
+        if allowlist.permits(s.as_str()) {
+            Ok(())
+        } else {
+            Err(ControlError::NotAllowed)
+        }
+    };
     match op {
         Op::Control { service, action } => {
+            allowed(service)?;
             admit_one(service, *action, topo, limits, window, busy, current)
         }
         Op::RestartInstance { instance } => {
+            let inst = topo
+                .instances()
+                .get(instance)
+                .ok_or(ControlError::NotAllowed)?;
+            allowed(&inst.server)?;
+            inst.headless.iter().try_for_each(allowed)?;
             admit_instance(instance, topo, limits, window, busy, current)
         }
     }

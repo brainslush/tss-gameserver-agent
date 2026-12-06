@@ -226,11 +226,11 @@ async fn setup_with(prepare: impl FnOnce(&MockHost)) -> Setup {
     let controller = Controller::new(
         hooked,
         Arc::clone(&topo),
-        config.rate_limits(),
+        &config,
         clock,
         monitor.clone(),
         pushes,
-        AuditLog::open(&dir.path().join(AUDIT_FILE)).unwrap(),
+        Arc::new(AuditLog::open(&dir.path().join(AUDIT_FILE)).unwrap()),
     );
     let logs = Arc::new(LogsHandler::new(
         Arc::clone(&registry),

@@ -4,10 +4,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use agent_core::Config;
 use agent_core::control::{Admitted, Current, Op, PORT_UNKNOWN, RateWindow, Step, Until, admit};
 use agent_core::state::Scm;
 use agent_core::topology::Topology;
+use agent_core::{Allowlist, Config, MatchMode};
 use agent_protocol::{Action, ControlError, InstanceId, OperationAction, ServiceId, Target};
 
 const AGENT: &str = include_str!("../../../fixtures/config/agent.toml");
@@ -56,6 +56,7 @@ fn current() -> BTreeMap<ServiceId, Current> {
 
 struct Case {
     topo: Topology,
+    allowlist: Allowlist,
     window: RateWindow,
     busy: BTreeSet<ServiceId>,
     current: BTreeMap<ServiceId, Current>,
@@ -65,6 +66,7 @@ impl Case {
     fn new() -> Self {
         Self {
             topo: topo(),
+            allowlist: Config::parse(AGENT, None).unwrap().allowlist().clone(),
             window: RateWindow::new(),
             busy: BTreeSet::new(),
             current: current(),
@@ -76,6 +78,7 @@ impl Case {
         admit(
             op,
             &self.topo,
+            &self.allowlist,
             limits,
             &self.window,
             &self.busy,
@@ -207,6 +210,44 @@ fn rate_limit_ignores_entries_older_than_a_minute() {
     window.prune(t(61));
     assert_eq!(window.per_service(&hc2()), 1);
     assert_eq!(window.total(), 2);
+}
+
+#[test]
+fn admit_refuses_a_service_outside_the_allowlist() {
+    // The topology knows HC2; a narrower allowlist doesn't permit it.
+    let mut case = Case::new();
+    case.allowlist = Allowlist::new(
+        MatchMode::Glob,
+        &["TSS*".to_owned()],
+        &["TSS-HC2".to_owned()],
+    )
+    .unwrap();
+    assert!(case.topo.service(&hc2()).is_some());
+    assert_eq!(
+        case.admit(&control(hc2(), Action::Start)).unwrap_err(),
+        ControlError::NotAllowed
+    );
+    assert_eq!(
+        case.admit(&restart_instance()).unwrap_err(),
+        ControlError::NotAllowed
+    );
+    assert!(case.admit(&control(hc1(), Action::Stop)).is_ok());
+}
+
+#[test]
+fn rate_window_forget_removes_exactly_the_record() {
+    let mut window = RateWindow::new();
+    window.record(t(0), &[hc2()]);
+    window.record(t(1), &[hc2(), hc1()]);
+    window.record(t(1), &[hc2()]);
+    window.forget(t(1), &[hc2(), hc1()]);
+    assert_eq!(window.total(), 2);
+    assert_eq!(window.per_service(&hc2()), 2);
+    assert_eq!(window.per_service(&hc1()), 0);
+    window.forget(t(5), &[hc2()]);
+    assert_eq!(window.total(), 2);
+    window.prune(t(61));
+    assert_eq!(window.total(), 1);
 }
 
 #[test]

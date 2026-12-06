@@ -24,6 +24,9 @@ use crate::monitor::{self, Settings};
 pub struct Started<H: HostBackend + 'static> {
     pub handler: Arc<AgentHandler<H>>,
     pub pushes: broadcast::Sender<Push>,
+    /// The audit file; [`AuditLog::close`] it when serving ends, so every queued line is
+    /// written before the runtime goes away.
+    pub audit: Arc<AuditLog>,
     /// The monitor's and the log registry's tasks.
     pub tasks: Supervised,
 }
@@ -120,8 +123,10 @@ where
     let topo = Arc::new(Topology::from_config(config));
     let (pushes, _) = broadcast::channel(256);
     let audit_path = config_dir.join(AUDIT_FILE);
-    let audit = AuditLog::open(&audit_path)
-        .map_err(|e| format!("audit file {}: {e}", audit_path.display()))?;
+    let audit = Arc::new(
+        AuditLog::open(&audit_path)
+            .map_err(|e| format!("audit file {}: {e}", audit_path.display()))?,
+    );
     let (monitor, monitor_task) = monitor::spawn(
         Arc::clone(&host),
         Arc::clone(&topo),
@@ -148,16 +153,17 @@ where
     let controller = Controller::new(
         host,
         Arc::clone(&topo),
-        config.rate_limits(),
+        config,
         clock,
         monitor.clone(),
         pushes.clone(),
-        audit,
+        Arc::clone(&audit),
     );
     let handler = Arc::new(AgentHandler::new(controller, monitor, topo, build, logs));
     Ok(Started {
         handler,
         pushes,
+        audit,
         tasks: Supervised {
             monitor: monitor_task,
             registry: registry_tasks,

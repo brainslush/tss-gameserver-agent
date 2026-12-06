@@ -8,7 +8,10 @@ use agent_protocol::{
     Action, ControlError, HcState, OperationAction, OperationResult, OperationStep, Push, Request,
     Response, RunState, ServiceState, Target,
 };
-use harness::{actor, controlled, controlled_with, finished, id, next_state, secs, state_of};
+use harness::{
+    Controlled, actor, config_with_global_limit, controlled, controlled_on, controlled_with,
+    finished, id, next_state, secs, state_of,
+};
 
 fn result_of(push: &Push) -> &OperationResult {
     match push {
@@ -339,5 +342,76 @@ async fn stop_waits_for_stopped() {
     assert_eq!(
         state_of(&c.m.monitor, &id("TSS-HC1")),
         RunState::Hc(HcState::Stopped)
+    );
+}
+
+/// The fixture under a global limit of 1, with the server stopped and the window empty again.
+async fn one_per_minute_with_the_server_stopped() -> Controlled {
+    let mut c = controlled_on(|_| {}, &config_with_global_limit(1)).await;
+    assert_eq!(
+        c.control("TSS Combat Server", Action::Stop).await,
+        Response::ControlAccepted
+    );
+    finished(&mut c.m.rx, secs(30)).await;
+    tokio::time::sleep(secs(61)).await;
+    c
+}
+
+/// Meets the mock's port gate from a blocking thread.
+async fn meet(gate: &std::sync::Arc<std::sync::Barrier>) {
+    let gate = std::sync::Arc::clone(gate);
+    tokio::task::spawn_blocking(move || {
+        gate.wait();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_admissions_respect_the_global_limit() {
+    let c = one_per_minute_with_the_server_stopped().await;
+    let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
+    c.m.host.hold_port_checks(std::sync::Arc::clone(&gate));
+    // The server's start is admitted and waits in its port check...
+    let handler = std::sync::Arc::clone(&c.handler);
+    let server = tokio::spawn(async move {
+        use agent::dispatch::Handler;
+        handler
+            .handle(
+                actor(),
+                Request::Control {
+                    service: id("TSS Combat Server"),
+                    action: Action::Start,
+                },
+            )
+            .await
+    });
+    meet(&gate).await;
+    // ...while a start of another service asks for the one slot left in the minute.
+    let hc2 = c.control("TSS-HC2", Action::Start).await;
+    meet(&gate).await;
+    let server = server.await.unwrap();
+    assert_eq!(server, Response::ControlAccepted);
+    assert_eq!(
+        hc2,
+        Response::ControlRejected {
+            error: ControlError::RateLimited
+        }
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_port_rejection_frees_the_rate_slot() {
+    let c = one_per_minute_with_the_server_stopped().await;
+    c.m.host.bind_foreign_udp(2330);
+    assert_eq!(
+        c.control("TSS Combat Server", Action::Start).await,
+        Response::ControlRejected {
+            error: ControlError::PortInUse { port: 2330 }
+        }
+    );
+    assert_eq!(
+        c.control("TSS-HC2", Action::Start).await,
+        Response::ControlAccepted
     );
 }

@@ -156,6 +156,7 @@ pub struct Controlled {
     pub m: Monitored,
     pub handler: Arc<AgentHandler<MockHost>>,
     pub audit: std::path::PathBuf,
+    pub audit_log: Arc<AuditLog>,
     _dir: tempfile::TempDir,
 }
 
@@ -165,22 +166,36 @@ pub async fn controlled() -> Controlled {
 
 /// Like [`controlled`], with `setup` run on the host before the monitor starts.
 pub async fn controlled_with(setup: impl FnOnce(&MockHost)) -> Controlled {
+    controlled_on(setup, &config()).await
+}
+
+/// The fixture config with `global_per_minute` set to `global`.
+pub fn config_with_global_limit(global: u32) -> Config {
+    let agent = format!(
+        "{AGENT}\n[rate_limits]\nper_service_per_minute = 6\nglobal_per_minute = {global}\n"
+    );
+    Config::parse(&agent, Some(DISCOVERED)).unwrap()
+}
+
+/// Like [`controlled_with`], with the controller under `config`'s allowlist and rate limits.
+pub async fn controlled_on(setup: impl FnOnce(&MockHost), config: &Config) -> Controlled {
     let m = monitored_with(setup).await;
     let dir = tempfile::tempdir().unwrap();
     let audit = dir.path().join(AUDIT_FILE);
+    let audit_log = Arc::new(AuditLog::open(&audit).unwrap());
     let controller = Controller::new(
         Arc::new(m.host.clone()),
         Arc::clone(&m.topo),
-        config().rate_limits(),
+        config,
         Arc::clone(&m.clock),
         m.monitor.clone(),
         m.pushes.clone(),
-        AuditLog::open(&audit).unwrap(),
+        Arc::clone(&audit_log),
     );
     let (registry, _tasks) = Registry::spawn(
         Arc::new(m.host.clone()),
         Arc::clone(&m.topo),
-        &config(),
+        config,
         &m.monitor,
         m.pushes.clone(),
     )
@@ -188,7 +203,7 @@ pub async fn controlled_with(setup: impl FnOnce(&MockHost)) -> Controlled {
     let logs = Arc::new(LogsHandler::new(
         registry,
         Arc::clone(&m.topo),
-        config().allowlist().clone(),
+        config.allowlist().clone(),
     ));
     let handler = Arc::new(AgentHandler::new(
         controller,
@@ -201,6 +216,7 @@ pub async fn controlled_with(setup: impl FnOnce(&MockHost)) -> Controlled {
         m,
         handler,
         audit,
+        audit_log,
         _dir: dir,
     }
 }
@@ -232,8 +248,9 @@ impl Controlled {
         .await
     }
 
-    /// The audit file's lines, parsed.
+    /// The audit file's lines, parsed, once every line queued so far is written.
     pub fn audit_lines(&self) -> Vec<serde_json::Value> {
+        self.audit_log.sync();
         std::fs::read_to_string(&self.audit)
             .unwrap()
             .lines()

@@ -12,7 +12,7 @@ mod services;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Barrier, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::SystemTime;
 
 use agent_core::config::WinPath;
@@ -61,6 +61,8 @@ struct State {
     hide_start_times: bool,
     /// Services whose name or config can't be read, by raw name.
     unreadable: Vec<String>,
+    /// A barrier every port check meets twice: on arrival and before it answers.
+    port_gate: Option<Arc<Barrier>>,
 }
 
 /// The host's UTC offset in seconds at a time.
@@ -267,6 +269,7 @@ impl MockHost {
                 failing_reads: BTreeMap::new(),
                 hide_start_times: false,
                 unreadable: Vec::new(),
+                port_gate: None,
             }),
         })))
     }
@@ -286,6 +289,12 @@ impl MockHost {
             live: None,
             start_behavior: StartBehavior::Normal,
         });
+    }
+
+    /// From now on, every `udp_port_in_use` meets `gate` twice: once when it arrives, and
+    /// again before it reads the host and answers. A test holds a port check in flight with it.
+    pub fn hold_port_checks(&self, gate: Arc<Barrier>) {
+        self.lock().port_gate = Some(gate);
     }
 
     /// From now on, `port` reads as bound by some other process.
@@ -453,6 +462,11 @@ impl HostBackend for MockHost {
     }
 
     fn udp_port_in_use(&self, port: u16) -> Result<bool, HostError> {
+        let gate = self.lock().port_gate.clone();
+        if let Some(gate) = gate {
+            gate.wait();
+            gate.wait();
+        }
         let state = self.lock();
         let ours = state.services.iter().any(|s| {
             s.game.is_some()
