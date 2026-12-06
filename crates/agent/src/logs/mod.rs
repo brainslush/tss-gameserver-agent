@@ -4,7 +4,7 @@
 mod registry;
 mod source;
 
-pub use registry::{INDEXING_WAIT, LogKey, Opened, Registry, SlotInfo, SlotState};
+pub use registry::{INDEXING_WAIT, LogKey, Opened, Registry, RegistryTasks, SlotInfo, SlotState};
 pub use source::HostSource;
 
 pub(crate) use registry::group_stub;

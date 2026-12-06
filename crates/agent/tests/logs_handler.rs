@@ -214,7 +214,7 @@ async fn setup_with(prepare: impl FnOnce(&MockHost)) -> Setup {
     )
     .await
     .unwrap();
-    let (registry, _follow) = Registry::spawn(
+    let (registry, _tasks) = Registry::spawn(
         Arc::clone(&hooked),
         Arc::clone(&topo),
         &config,

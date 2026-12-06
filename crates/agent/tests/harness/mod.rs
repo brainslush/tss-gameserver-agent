@@ -177,7 +177,7 @@ pub async fn controlled_with(setup: impl FnOnce(&MockHost)) -> Controlled {
         m.pushes.clone(),
         AuditLog::open(&audit).unwrap(),
     );
-    let (registry, _follow) = Registry::spawn(
+    let (registry, _tasks) = Registry::spawn(
         Arc::new(m.host.clone()),
         Arc::clone(&m.topo),
         &config(),

@@ -17,7 +17,7 @@ use crate::audit::{AUDIT_FILE, AuditLog};
 use crate::controller::Controller;
 use crate::handler::AgentHandler;
 use crate::handlers::logs::LogsHandler;
-use crate::logs::Registry;
+use crate::logs::{Registry, RegistryTasks};
 use crate::monitor::{self, Settings};
 
 /// What [`start`] built.
@@ -32,16 +32,20 @@ pub struct Started<H: HostBackend + 'static> {
 /// exits (and the service manager restarts it).
 pub struct Supervised {
     monitor: JoinHandle<()>,
-    registry: JoinHandle<()>,
+    registry: RegistryTasks,
 }
 
 impl Supervised {
     /// Resolves when the first task ends, naming it.
     pub async fn died(self) -> TaskDied {
-        let Self { monitor, registry } = self;
+        let Self {
+            monitor,
+            registry: RegistryTasks { follow, events },
+        } = self;
         let (task, joined) = tokio::select! {
             joined = monitor => ("monitor", joined),
-            joined = registry => ("log registry", joined),
+            joined = follow => ("log registry", joined),
+            joined = events => ("log registry events", joined),
         };
         TaskDied {
             task,
@@ -66,7 +70,7 @@ fn panic_text(e: JoinError) -> String {
 /// A supervised task ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskDied {
-    /// `"monitor"` or `"log registry"`.
+    /// `"monitor"`, `"log registry"` (its updater) or `"log registry events"`.
     pub task: &'static str,
     /// The panic's text, or `"ended"`.
     pub message: String,
@@ -128,7 +132,7 @@ where
     )
     .await
     .map_err(|e| format!("watching the host: {e}"))?;
-    let (registry, registry_task) = Registry::spawn(
+    let (registry, registry_tasks) = Registry::spawn(
         Arc::clone(&host),
         Arc::clone(&topo),
         config,
@@ -156,7 +160,7 @@ where
         pushes,
         tasks: Supervised {
             monitor: monitor_task,
-            registry: registry_task,
+            registry: registry_tasks,
         },
     })
 }

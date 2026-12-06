@@ -269,7 +269,7 @@ async fn setup_gated(prepare: impl FnOnce(&MockHost), gate_setup: impl FnOnce(&G
     .unwrap();
     let opens_before = gate.opens.lock().unwrap().len();
     gate_setup(&gate);
-    let (registry, _follow) = Registry::spawn(gated, topo, &config, &monitor, pushes).await;
+    let (registry, _tasks) = Registry::spawn(gated, topo, &config, &monitor, pushes).await;
     Setup {
         host,
         gate,

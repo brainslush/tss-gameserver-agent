@@ -5,6 +5,7 @@
 mod harness;
 mod support;
 
+use std::cell::Cell;
 use std::net::SocketAddr;
 use std::pin::pin;
 use std::sync::Arc;
@@ -23,14 +24,26 @@ use agent_host::{
     ServiceStatus, Watch,
 };
 use agent_protocol::ServiceId;
-use harness::{PausedClock, config, id};
+use harness::{HC1_DIR, PausedClock, config, id, path};
 use support::{TIMINGS, test_tls};
 use url::Url;
 
-/// The mock host, whose `status` panics once armed (only the monitor reads it here).
+/// An old RPT of TSS-HC1 that no one has open.
+const HC1_OLD: &str = "arma3server_x64_2025-02-17_22-34-30.rpt";
+
+thread_local! {
+    /// Set by `status`, taken by the next `list_dir` on the same thread: the monitor reads a
+    /// service's status and then lists its log directory in one blocking call, while the log
+    /// registry's listings call `list_dir` alone.
+    static AFTER_STATUS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The mock host with two injected panics: once `armed`, `status` panics (only the monitor
+/// reads it here); once `listing_armed`, `list_dir` panics unless the monitor calls it.
 struct PanicHost {
     inner: MockHost,
     armed: AtomicBool,
+    listing_armed: AtomicBool,
 }
 
 impl HostBackend for PanicHost {
@@ -41,6 +54,7 @@ impl HostBackend for PanicHost {
     }
     fn status(&self, s: &ServiceId) -> Result<ServiceStatus, HostError> {
         assert!(!self.armed.load(Ordering::SeqCst), "injected monitor panic");
+        AFTER_STATUS.set(true);
         self.inner.status(s)
     }
     fn start(&self, s: &ServiceId) -> Result<(), HostError> {
@@ -56,6 +70,11 @@ impl HostBackend for PanicHost {
         self.inner.udp_port_in_use(port)
     }
     fn list_dir(&self, dir: &WinPath) -> Result<Vec<DirEntry>, HostError> {
+        let monitor = AFTER_STATUS.replace(false);
+        assert!(
+            monitor || !self.listing_armed.load(Ordering::SeqCst),
+            "injected listing panic"
+        );
         self.inner.list_dir(dir)
     }
     fn open_shared(&self, file: &WinPath) -> Result<MockFile, HostError> {
@@ -94,6 +113,7 @@ fn host() -> (Arc<PanicHost>, Arc<dyn Clock>) {
     let host = Arc::new(PanicHost {
         inner,
         armed: AtomicBool::new(false),
+        listing_armed: AtomicBool::new(false),
     });
     (host, clock)
 }
@@ -130,6 +150,46 @@ async fn a_dead_monitor_ends_serve() {
             assert_eq!(t.task, "monitor");
             assert!(
                 t.message.contains("injected monitor panic"),
+                "{}",
+                t.message
+            );
+        }
+        other => panic!("expected TaskDied, got {other:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dead_registry_event_task_ends_serve() {
+    let (host, clock) = host();
+    let config = config();
+    let dir = tempfile::tempdir().unwrap();
+    let (_trigger, shutdown) = Shutdown::new();
+    let mut serving = pin!(cli::serve(
+        Arc::clone(&host),
+        &config,
+        dir.path(),
+        clock,
+        settings(),
+        AgentKey::generate().unwrap(),
+        shutdown,
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), &mut serving)
+            .await
+            .is_err(),
+        "serve ended before anything died"
+    );
+    host.listing_armed.store(true, Ordering::SeqCst);
+    // The removal's directory event makes the registry re-list the directory.
+    host.inner.delete(&path(HC1_DIR, HC1_OLD)).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(1), &mut serving)
+        .await
+        .expect("serve did not end within 1 s of the registry event task's death");
+    match result {
+        Err(RunError::TaskDied(t)) => {
+            assert_eq!(t.task, "log registry events");
+            assert!(
+                t.message.contains("injected listing panic"),
                 "{}",
                 t.message
             );
