@@ -13,7 +13,9 @@ expression: "parse(&fixture(name), anchor)"
         kind: Line,
         text: "*** Start: Players Networking Diagnostics ***",
         truncated: false,
-        follows_dangling: false,
+        masker: LineMasker {
+            states: 1,
+        },
     },
     Entry {
         range: 68..168,
@@ -25,7 +27,9 @@ expression: "parse(&fixture(name), anchor)"
         kind: Line,
         text: "  headlessclient bandwidth=<16777216,16777216,16777216> ping=<0,0,0> desync=0",
         truncated: false,
-        follows_dangling: false,
+        masker: LineMasker {
+            states: 1,
+        },
     },
     Entry {
         range: 168..234,
@@ -37,7 +41,9 @@ expression: "parse(&fixture(name), anchor)"
         kind: Line,
         text: "*** End: Players Networking Diagnostics ***",
         truncated: false,
-        follows_dangling: false,
+        masker: LineMasker {
+            states: 1,
+        },
     },
     Entry {
         range: 234..302,
@@ -49,7 +55,9 @@ expression: "parse(&fixture(name), anchor)"
         kind: Line,
         text: "*** Start: Players Networking Diagnostics ***",
         truncated: false,
-        follows_dangling: false,
+        masker: LineMasker {
+            states: 1,
+        },
     },
     Entry {
         range: 302..402,
@@ -61,7 +69,9 @@ expression: "parse(&fixture(name), anchor)"
         kind: Line,
         text: "  headlessclient bandwidth=<16777216,16777216,16777216> ping=<0,0,0> desync=0",
         truncated: false,
-        follows_dangling: false,
+        masker: LineMasker {
+            states: 1,
+        },
     },
     Entry {
         range: 402..468,
@@ -73,7 +83,9 @@ expression: "parse(&fixture(name), anchor)"
         kind: Line,
         text: "*** End: Players Networking Diagnostics ***",
         truncated: false,
-        follows_dangling: false,
+        masker: LineMasker {
+            states: 1,
+        },
     },
     Entry {
         range: 468..536,
@@ -85,7 +97,9 @@ expression: "parse(&fixture(name), anchor)"
         kind: Line,
         text: "*** Start: Players Networking Diagnostics ***",
         truncated: false,
-        follows_dangling: false,
+        masker: LineMasker {
+            states: 1,
+        },
     },
     Entry {
         range: 536..636,
@@ -97,7 +111,9 @@ expression: "parse(&fixture(name), anchor)"
         kind: Line,
         text: "  headlessclient bandwidth=<16777216,16777216,16777216> ping=<0,0,0> desync=0",
         truncated: false,
-        follows_dangling: false,
+        masker: LineMasker {
+            states: 1,
+        },
     },
     Entry {
         range: 636..702,
@@ -109,7 +125,9 @@ expression: "parse(&fixture(name), anchor)"
         kind: Line,
         text: "*** End: Players Networking Diagnostics ***",
         truncated: false,
-        follows_dangling: false,
+        masker: LineMasker {
+            states: 1,
+        },
     },
     Entry {
         range: 702..770,
@@ -121,7 +139,9 @@ expression: "parse(&fixture(name), anchor)"
         kind: Line,
         text: "*** Start: Players Networking Diagnostics ***",
         truncated: false,
-        follows_dangling: false,
+        masker: LineMasker {
+            states: 1,
+        },
     },
     Entry {
         range: 770..870,
@@ -133,7 +153,9 @@ expression: "parse(&fixture(name), anchor)"
         kind: Line,
         text: "  headlessclient bandwidth=<16777216,16777216,16777216> ping=<0,0,0> desync=0",
         truncated: false,
-        follows_dangling: false,
+        masker: LineMasker {
+            states: 1,
+        },
     },
     Entry {
         range: 870..936,
@@ -145,6 +167,8 @@ expression: "parse(&fixture(name), anchor)"
         kind: Line,
         text: "*** End: Players Networking Diagnostics ***",
         truncated: false,
-        follows_dangling: false,
+        masker: LineMasker {
+            states: 1,
+        },
     },
 ]

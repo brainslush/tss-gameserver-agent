@@ -6,9 +6,10 @@
 //! an LF file, where every LF ends a record.
 //!
 //! Redaction goes by **lines**, text between LF bytes, so a record with soft breaks is
-//! several lines: a line after a [`dangling`](super::redact::dangling) one is masked whole,
-//! across records and entries alike. Records are classified on their raw text, so masking
-//! never changes an entry's range or kind.
+//! several lines, masked by one [`LineMasker`] across records and entries alike: a line after
+//! a [`dangling`](super::redact::dangling) one is masked whole, and so is every line the
+//! record-level redaction hid. Records are classified on their raw text, so masking never
+//! changes an entry's range or kind.
 
 use std::borrow::Cow;
 
@@ -39,11 +40,11 @@ struct Open {
     kind: EntryKind,
     text: String,
     truncated: bool,
-    follows_dangling: bool,
+    masker: LineMasker,
 }
 
 impl Open {
-    fn new(start: u64, at: Option<LocalSecs>, kind: EntryKind, follows_dangling: bool) -> Self {
+    fn new(start: u64, at: Option<LocalSecs>, kind: EntryKind, masker: LineMasker) -> Self {
         Self {
             start,
             end: start,
@@ -51,7 +52,7 @@ impl Open {
             kind,
             text: String::new(),
             truncated: false,
-            follows_dangling,
+            masker,
         }
     }
 
@@ -76,7 +77,7 @@ impl Open {
             kind: self.kind,
             text: self.text,
             truncated: self.truncated,
-            follows_dangling: self.follows_dangling,
+            masker: self.masker,
         }
     }
 }
@@ -90,8 +91,8 @@ pub struct ResumePoint {
     /// The entry's time: it dates the short timestamps that follow.
     pub at: Option<LocalSecs>,
     pub crlf: bool,
-    /// The line before the entry was dangling: the parse starts masking.
-    pub after_dangling: bool,
+    /// What the lines before the entry left: the parse starts masking with it.
+    pub masker: LineMasker,
 }
 
 /// Turns the bytes of a log file into entries, in any number of [`feed`](Self::feed) calls:
@@ -215,7 +216,7 @@ impl EntryParser {
             clock: point.at.map(LineClock::new),
             open: None,
             block: None,
-            masker: LineMasker::new(point.after_dangling),
+            masker: point.masker,
         }
     }
 
@@ -232,7 +233,7 @@ impl EntryParser {
             },
             // Arma's logs are CRLF; a parser that hasn't seen a line end yet assumes it.
             crlf: self.crlf.unwrap_or(true),
-            after_dangling: entry.follows_dangling,
+            masker: entry.masker,
         }
     }
 
@@ -330,19 +331,22 @@ impl EntryParser {
         self.raw = raw;
     }
 
-    /// `text` masked line by line, carrying the masker's state; borrowed when unchanged.
+    /// One record's `text` masked line by line, carrying the masker's state, and the record
+    /// ended; borrowed when unchanged.
     fn mask<'a>(&mut self, text: &'a str) -> Cow<'a, str> {
         if text.contains('\n') {
             Cow::Owned(self.masker.text(text))
         } else {
-            self.masker.line(text)
+            let masked = self.masker.line(text);
+            self.masker.end_record();
+            masked
         }
     }
 
     /// Adds one record to the entries.
     fn take(&mut self, record: &Record, out: &mut Vec<Entry>) {
-        // Whether the record's first line is masked whole, before masking moves on.
-        let follows_dangling = self.masker.after_dangling();
+        // What the record's first line is masked with, before masking moves on.
+        let start_state = self.masker;
         let (stamp, rest) = split_stamp(record.text);
         let Some(stamp) = stamp else {
             // A continuation, or a header line.
@@ -357,7 +361,7 @@ impl EntryParser {
             let masked = self.mask(record.text);
             let open = self
                 .open
-                .get_or_insert_with(|| Open::new(record.start, None, kind, follows_dangling));
+                .get_or_insert_with(|| Open::new(record.start, None, kind, start_state));
             let first = open.end == open.start;
             open.push(record.end, &masked, first);
             return;
@@ -404,7 +408,7 @@ impl EntryParser {
             self.block = None;
             EntryKind::Line
         };
-        let mut open = Open::new(record.start, at, kind, follows_dangling);
+        let mut open = Open::new(record.start, at, kind, start_state);
         open.push(record.end, &masked, true);
         self.open = Some(open);
     }

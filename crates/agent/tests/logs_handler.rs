@@ -1170,7 +1170,7 @@ async fn split_password_is_masked_in_every_response() {
     let value_index = EntryParser::new(name_time(HC2_CURRENT))
         .feed(&bytes)
         .iter()
-        .position(|e| e.follows_dangling)
+        .position(|e| !e.masker.is_clean())
         .unwrap() as u64;
     let value_offset = bytes
         .windows(VALUE.len() + 9)

@@ -235,7 +235,8 @@ proptest! {
     }
 }
 
-/// The file's lines with their ends: each line's content masked, its end kept.
+/// The file's lines with their ends: each line's content masked, its end kept; a CRLF ends
+/// a record.
 fn redacted_lines(bytes: &[u8]) -> Vec<(u64, u64, String)> {
     let mut out = Vec::new();
     let mut start = 0u64;
@@ -249,6 +250,9 @@ fn redacted_lines(bytes: &[u8]) -> Vec<(u64, u64, String)> {
             (line, "")
         };
         let text = masker.line(&String::from_utf8_lossy(content)).into_owned() + end;
+        if end == "\r\n" {
+            masker.end_record();
+        }
         let next = start + line.len() as u64;
         out.push((start, next, text));
         start = next;
@@ -565,4 +569,157 @@ fn raw_lookback_past_the_line_limit_masks() {
     let at = (RAW_LINE_MAX + 2) as u64;
     let chunk = read_raw(&mut MemSource::new(&bytes), at, 1, FRAME_BUDGET).unwrap();
     assert_eq!(chunk.text, "***\r\n");
+}
+
+// ---- Fix round 1: every record-level mask is kept -------------------------------------------
+
+/// The reviewer's records (bare LFs inside a CRLF record) and the value each hid.
+const RECORD_CASES: &[(&str, &str)] = &[
+    ("x -password=\"ab\ncdSECRET\" y", "SECRET"),
+    ("x -password=\"ab\ncd\nefSECRET\" y", "SECRET"),
+    ("password\n= SECRET1;", "SECRET1"),
+    ("password =\n\nSECRET2", "SECRET2"),
+    ("password\n=\nSECRET3", "SECRET3"),
+    ("password =   \n   \nSECRET5", "SECRET5"),
+    ("Error in expression <_password\n= SECRET4;>", "SECRET4"),
+];
+
+/// Every line start of `bytes`, 0 included.
+fn line_starts(bytes: &[u8]) -> Vec<u64> {
+    std::iter::once(0)
+        .chain(
+            bytes
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| **b == b'\n')
+                .map(|(i, _)| i as u64 + 1),
+        )
+        .filter(|&s| s < bytes.len() as u64)
+        .collect()
+}
+
+/// Raw from every line start, read on to the end; and the file read in one-line chunks.
+fn raw_reads(bytes: &[u8]) -> Vec<String> {
+    let mut src = MemSource::new(bytes);
+    let mut out: Vec<String> = line_starts(bytes)
+        .into_iter()
+        .map(|s| read_raw(&mut src, s, u32::MAX, FRAME_BUDGET).unwrap().text)
+        .collect();
+    let mut chunked = String::new();
+    let mut offset = 0;
+    loop {
+        let chunk = read_raw(&mut src, offset, 1, FRAME_BUDGET).unwrap();
+        chunked.push_str(&chunk.text);
+        if chunk.eof {
+            break;
+        }
+        offset = chunk.next;
+    }
+    out.push(chunked);
+    out
+}
+
+#[test]
+fn raw_keeps_record_level_masks() {
+    for &(record, value) in RECORD_CASES {
+        assert!(
+            !agent_core::logs::redact(record).contains(value),
+            "{record:?}"
+        );
+        let bytes = format!(" 0:00:01 a\r\n 0:00:01 {record}\r\n 0:00:02 next\r\n");
+        for text in raw_reads(bytes.as_bytes()) {
+            assert!(!text.contains(value), "{record:?}: {text:?}");
+        }
+    }
+}
+
+/// Templates of password-ish pieces with a value `v` somewhere.
+fn templates() -> impl Strategy<Value = (String, String)> {
+    let piece = prop_oneof![
+        Just("password"),
+        Just(" "),
+        Just("="),
+        Just("\n"),
+        Just("\""),
+        Just("-password="),
+        Just(";"),
+        Just("x"),
+    ];
+    (
+        proptest::collection::vec(piece, 0..14),
+        "[a-z0-9]{6,12}",
+        any::<prop::sample::Index>(),
+    )
+        .prop_map(|(pieces, v, at)| {
+            let mut pieces: Vec<String> = pieces.into_iter().map(str::to_owned).collect();
+            pieces.insert(at.index(pieces.len() + 1), v.clone());
+            (pieces.concat(), v)
+        })
+}
+
+proptest! {
+    /// What the old record-level redaction hid stays hidden: in entry text, in script-error
+    /// fields, and in Raw read whole or from any line start.
+    #[test]
+    fn masking_hides_what_record_level_redaction_hid((t, v) in templates()) {
+        if agent_core::logs::redact(&t).contains(&v) {
+            return Ok(());
+        }
+        // A CRLF line first: it makes a CRLF file, where `t` is one record.
+        let line = format!(" 0:00:00 a\r\n 0:00:01 {t}\r\n 0:00:02 end\r\n");
+        let block = format!(
+            " 0:00:00 a\r\n 0:00:01 Error in expression <{t}>\r\n 0:00:01   Error position: <{t}>\r\n 0:00:01   Error {t}\r\n 0:00:02 end\r\n"
+        );
+        for bytes in [&line, &block] {
+            for e in one_shot(bytes.as_bytes(), None) {
+                prop_assert!(!format!("{:?}", e.kind).contains(&v), "{:?}", e);
+                prop_assert!(!e.text.contains(&v), "{:?}", e);
+            }
+        }
+        for bytes in [format!("{t}\r\nend\r\n"), line] {
+            for text in raw_reads(bytes.as_bytes()) {
+                prop_assert!(!text.contains(&v), "{:?}: {:?}", bytes, text);
+            }
+        }
+    }
+}
+
+#[test]
+fn raw_lookback_replays_the_state() {
+    // Inside an open quoted value: masked from any line start, as from the start.
+    let bytes = b" 0:00:01 x -password=\"ab\ncd\nef\" y\r\n 0:00:02 ok\r\n";
+    let whole = read_raw(&mut MemSource::new(bytes), 0, u32::MAX, FRAME_BUDGET).unwrap();
+    assert_eq!(
+        whole.text,
+        " 0:00:01 x -password=***\n***\n***\r\n 0:00:02 ok\r\n"
+    );
+    for offset in [25, 28] {
+        let chunk = read_raw(&mut MemSource::new(bytes), offset, u32::MAX, FRAME_BUDGET).unwrap();
+        assert!(
+            whole.text.ends_with(&chunk.text),
+            "{offset}: {:?}",
+            chunk.text
+        );
+    }
+    // Far past the look-back, short CRLF records settle the state: nothing extra is masked.
+    let mut bytes = b" 0:00:01 x -password=\"ab\n".to_vec();
+    while bytes.len() < 3 * RAW_LINE_MAX {
+        bytes.extend_from_slice(b" 0:00:01 filler line\r\n");
+    }
+    let last = bytes.len() as u64;
+    bytes.extend_from_slice(b" 0:00:02 plain\r\n");
+    let chunk = read_raw(&mut MemSource::new(&bytes), last, 1, FRAME_BUDGET).unwrap();
+    assert_eq!(chunk.text, " 0:00:02 plain\r\n");
+    // Past the look-back without a record end, the state can't be known: masked, as a read
+    // from the start masks it (the quote is still open).
+    let mut bytes = b"x -password=\"ab\n".to_vec();
+    while bytes.len() < 3 * RAW_LINE_MAX {
+        bytes.extend_from_slice(b"inside the value\n");
+    }
+    let last = bytes.len() as u64;
+    bytes.extend_from_slice(b"still inside\n");
+    let chunk = read_raw(&mut MemSource::new(&bytes), last, 1, FRAME_BUDGET).unwrap();
+    assert_eq!(chunk.text, "***\n");
+    let whole = read_raw(&mut MemSource::new(&bytes), 0, u32::MAX, usize::MAX).unwrap();
+    assert!(whole.text.ends_with("***\n***\n"));
 }
