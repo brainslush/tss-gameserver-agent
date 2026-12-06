@@ -52,6 +52,7 @@ jobs:
       # and set its DACL.
       - run: cargo nextest run -p agent-host --test windows_scm --test windows_security --locked --run-ignored all
       # Admin-only acceptance: the release binary installed as the real service, started, stopped
-      # (graceful Close at a stand-in tss-page), updated, uninstalled and purged.
+      # (graceful Close at a stand-in tss-page), updated, uninstalled and purged (taking back a
+      # grant on a dummy service, which uses tss-test-service.exe built above).
       - run: cargo build -p agent --release --locked
       - run: cargo nextest run -p agent --test windows_service --locked --run-ignored all

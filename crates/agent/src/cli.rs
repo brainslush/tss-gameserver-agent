@@ -278,7 +278,8 @@ fn refuse_while_service_runs() -> Result<(), String> {
 }
 
 /// Starts the agent over `host` (see [`runtime::start`]) and serves tss-page until
-/// `shutdown` fires. Call inside a tokio runtime.
+/// `shutdown` fires; a shutdown during start-up ends it at once with `Ok`. Call inside a
+/// tokio runtime.
 ///
 /// # Errors
 /// [`RunError::Start`] when the agent can't start; [`RunError::TaskDied`] as soon as the
@@ -295,13 +296,19 @@ pub async fn serve<H: HostBackend + 'static>(
 where
     H::File: 'static,
 {
+    // A Stop during start-up must not wait for it: the service manager gives up on a
+    // service that doesn't stop. Dropping the start drops what it had set up.
+    let mut stopping = shutdown.clone();
+    let started = tokio::select! {
+        biased;
+        () = stopping.wait() => return Ok(()),
+        started = runtime::start(host, config, dir, clock, settings.build.clone()) => started,
+    };
     let Started {
         handler,
         pushes,
         tasks,
-    } = runtime::start(host, config, dir, clock, settings.build.clone())
-        .await
-        .map_err(RunError::Start)?;
+    } = started.map_err(RunError::Start)?;
     tokio::select! {
         () = session::run(settings, key, handler, pushes, shutdown) => Ok(()),
         died = tasks.died() => Err(RunError::TaskDied(died)),

@@ -30,7 +30,7 @@ All commands accept `--config-dir DIR`, before or after the command name. Use it
 
 ## First install
 
-1. Unzip the release anywhere, for example into your Downloads folder.
+1. Unzip the release anywhere, for example into your Downloads folder. It holds `tss-gameserver-agent.exe`, `README.md` and a `docs\` folder with this guide (`install.md`) and `smoke-checklist.md`.
 2. In an elevated prompt, in that folder, run:
    ```powershell
    .\tss-gameserver-agent.exe install
@@ -64,7 +64,7 @@ All commands accept `--config-dir DIR`, before or after the command name. Use it
    ```
    or use the Services console. The panel should show the agent as connected within a few seconds.
 
-Then work through `docs/smoke-checklist.md`.
+Then work through [`smoke-checklist.md`](smoke-checklist.md), next to this file in the zip's `docs\` folder.
 
 ## Update
 
@@ -96,7 +96,7 @@ The service writes `C:\ProgramData\tss-gameserver-agent\logs\agent.YYYY-MM-DD.lo
 
 Every reason the agent ends is logged before the process exits.
 
-`tss-gameserver-agent.exe run` is for the foreground. It logs to the terminal only and refuses to start unless the installed service is stopped (`the installed service is running; stop it first (sc.exe stop tss-gameserver-agent)`): two agents with one key would keep replacing each other at tss-page.
+`tss-gameserver-agent.exe run` is for the foreground. It logs to the terminal only and refuses to start unless the installed service is stopped (`the installed service is running; stop it first (sc.exe stop tss-gameserver-agent)`): two agents with one key would keep replacing each other at tss-page. It also refuses when it can't ask the service manager for the service's state (`can't check whether tss-gameserver-agent is running: …`). With no service installed, it starts.
 
 ## Uninstall and purge
 
@@ -132,8 +132,9 @@ Recovery: Windows restarts the service after 10 s, 10 s and 60 s, and resets the
 
 - **`install` says to run from an elevated prompt.** Open PowerShell with Run as administrator. `install`, `uninstall` and `discover` all need it.
 - **The service stops at once with code 10.** `agent.toml` or `discovered.toml` is invalid. The log names the key or line. Fix it and start the service again.
-- **Code 11.** The key is missing, unreadable or readable by others. Do not run `keygen --force` unless you mean to replace the identity: tss-page then needs the new public key. Rerun `install` to restore the config dir permissions.
+- **Code 11.** The key is missing, unreadable or readable by others. Rerun `install`: it restores the config dir permissions. If the key is missing, `install` generates a NEW key and prints `new key: paste it into tss-page`; enter that new public key in tss-page, or the agent can't connect. Do not run `keygen --force` unless you mean to replace the identity: tss-page then needs the new public key too.
 - **The panel shows the agent offline.** Check `sc.exe query tss-gameserver-agent`, then the newest log file. Check that `site_url` is correct and the page's certificate is valid, and that the key in tss-page matches the public key (`tss-gameserver-agent keygen` refuses to replace an existing key and does not print it again; the one printed by `install` is the one to use).
-- **`run` refuses to start.** The installed service is running (or starting or stopping). Stop it first with `sc.exe stop tss-gameserver-agent`.
+- **`run` refuses to start.** The installed service is not stopped (running, starting or stopping): stop it first with `sc.exe stop tss-gameserver-agent`. Or the service manager can't be queried (`can't check whether tss-gameserver-agent is running`): check `sc.exe query tss-gameserver-agent` from the same prompt.
+- **`install` says the old service is still marked for deletion.** An earlier `uninstall` deleted it, but Windows removes it only once nothing holds it open. Close the Services console (`services.msc`) and any `sc` sessions, then rerun `install`.
 - **Only part of the services show in the panel.** Rerun `discover --dry-run`, then check the allowlist in `agent.toml`.
 - **A non-admin can change something.** That is a bug; report it. Rerun `install`: it resets the permissions of the config dir and of the service. It does not change the Program Files dir: if others can write there, `install` refuses and names who, and you fix that folder's permissions by hand.

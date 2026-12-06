@@ -40,11 +40,17 @@ thread_local! {
 
 /// The mock host with two injected panics: once `armed`, `status` panics (only the monitor
 /// reads it here); once `listing_armed`, `list_dir` panics unless the monitor calls it.
+/// While `held`, `status` waits (up to [`HOLD_MAX`]) and sets `entered`: a slow start-up.
 struct PanicHost {
     inner: MockHost,
     armed: AtomicBool,
     listing_armed: AtomicBool,
+    held: AtomicBool,
+    entered: AtomicBool,
 }
+
+/// The longest `status` waits while held, so a test can't hang on it.
+const HOLD_MAX: Duration = Duration::from_secs(10);
 
 impl HostBackend for PanicHost {
     type File = MockFile;
@@ -54,6 +60,11 @@ impl HostBackend for PanicHost {
     }
     fn status(&self, s: &ServiceId) -> Result<ServiceStatus, HostError> {
         assert!(!self.armed.load(Ordering::SeqCst), "injected monitor panic");
+        let t0 = std::time::Instant::now();
+        while self.held.load(Ordering::SeqCst) && t0.elapsed() < HOLD_MAX {
+            self.entered.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(10));
+        }
         AFTER_STATUS.set(true);
         self.inner.status(s)
     }
@@ -114,6 +125,8 @@ fn host() -> (Arc<PanicHost>, Arc<dyn Clock>) {
         inner,
         armed: AtomicBool::new(false),
         listing_armed: AtomicBool::new(false),
+        held: AtomicBool::new(false),
+        entered: AtomicBool::new(false),
     });
     (host, clock)
 }
@@ -224,4 +237,45 @@ async fn shutdown_ends_serve_ok() {
         .await
         .expect("serve did not end within 1 s of shutdown");
     assert!(result.is_ok(), "{result:?}");
+}
+
+/// A Stop while the agent is still starting ends `serve` at once, without waiting for the
+/// start-up. Real time: the held host call blocks a thread.
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_during_start_ends_serve_ok() {
+    let (host, clock) = host();
+    host.held.store(true, Ordering::SeqCst);
+    let config = config();
+    let dir = tempfile::tempdir().unwrap();
+    let (trigger, shutdown) = Shutdown::new();
+    let serving = tokio::spawn({
+        let host = Arc::clone(&host);
+        let dir = dir.path().to_owned();
+        async move {
+            cli::serve(
+                host,
+                &config,
+                &dir,
+                clock,
+                settings(),
+                AgentKey::generate().unwrap(),
+                shutdown,
+            )
+            .await
+        }
+    });
+    let t0 = std::time::Instant::now();
+    while !host.entered.load(Ordering::SeqCst) {
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "start never reached the host"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    trigger.trigger();
+    let result = tokio::time::timeout(Duration::from_secs(2), serving).await;
+    // Let the held call return before asserting, so the runtime can shut down.
+    host.held.store(false, Ordering::SeqCst);
+    let result = result.expect("serve did not end within 2 s of shutdown during start");
+    assert!(result.unwrap().is_ok());
 }

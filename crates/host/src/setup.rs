@@ -64,7 +64,8 @@ pub trait ServiceSetup {
     fn update(&self, name: &str, spec: &ServiceSpec) -> io::Result<()>;
 
     /// Marks the service for deletion; it goes once it is stopped and no handle is open.
-    /// A service that doesn't exist counts as deleted (`Ok`), so `uninstall` can be rerun.
+    /// A service that doesn't exist, or is marked for deletion already, counts as deleted
+    /// (`Ok`), so `uninstall` can be rerun.
     ///
     /// # Errors
     /// When it can't be opened or deleted.
@@ -83,6 +84,20 @@ pub trait ServiceSetup {
     /// # Errors
     /// `TimedOut` as above, or when it can't be stopped or queried.
     fn stop(&self, name: &str, wait: Duration) -> io::Result<()>;
+}
+
+/// `ERROR_SERVICE_DOES_NOT_EXIST`.
+pub(crate) const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
+/// `ERROR_SERVICE_MARKED_FOR_DELETE`: deleted already, gone once its last handle closes.
+pub const ERROR_SERVICE_MARKED_FOR_DELETE: i32 = 1072;
+
+/// Whether `e`, from opening or deleting a service, means it is gone or going already.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn deleted_already(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(ERROR_SERVICE_DOES_NOT_EXIST | ERROR_SERVICE_MARKED_FOR_DELETE)
+    )
 }
 
 /// The executable of a service command line (`lpBinaryPathName`): the quoted first token,
@@ -126,6 +141,14 @@ mod tests {
     #[test]
     fn unterminated_quote_takes_the_rest() {
         assert_eq!(binary_of(r#""C:\a b.exe"#), PathBuf::from(r"C:\a b.exe"));
+    }
+
+    #[test]
+    fn missing_or_marked_for_deletion_counts_as_deleted() {
+        assert!(deleted_already(&io::Error::from_raw_os_error(1060)));
+        assert!(deleted_already(&io::Error::from_raw_os_error(1072)));
+        assert!(!deleted_already(&io::Error::from_raw_os_error(5)));
+        assert!(!deleted_already(&io::Error::other("x")));
     }
 
     #[test]

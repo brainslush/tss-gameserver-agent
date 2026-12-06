@@ -13,10 +13,12 @@ use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
 use super::ffi;
 use crate::ScmState;
-use crate::setup::{Installed, RECOVERY, RECOVERY_RESET, ServiceSetup, ServiceSpec, binary_of};
+use crate::setup::{
+    ERROR_SERVICE_DOES_NOT_EXIST, Installed, RECOVERY, RECOVERY_RESET, ServiceSetup, ServiceSpec,
+    binary_of, deleted_already,
+};
 use crate::windows_rules::scm_state;
 
-const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
 const ERROR_SERVICE_CANNOT_ACCEPT_CTRL: i32 = 1061;
 const ERROR_SERVICE_NOT_ACTIVE: i32 = 1062;
 
@@ -150,12 +152,12 @@ impl ServiceSetup for WindowsSetup {
     }
 
     fn delete(&self, name: &str) -> io::Result<()> {
-        let service = match open(name, ServiceAccess::DELETE) {
-            Ok(service) => service,
-            Err(e) if e.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST) => return Ok(()),
-            Err(e) => return Err(e),
-        };
-        service.delete().map_err(io_error)
+        let deleted = open(name, ServiceAccess::DELETE)
+            .and_then(|service| service.delete().map_err(io_error));
+        match deleted {
+            Err(e) if deleted_already(&e) => Ok(()),
+            deleted => deleted,
+        }
     }
 
     fn start(&self, name: &str) -> io::Result<()> {

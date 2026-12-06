@@ -74,8 +74,6 @@ impl Host {
         let security = FakeSecurity::default();
         security.set_path(&program_files, &program_files_dacl());
         let config_dir = tmp.path().join("config");
-        // The fake sets a DACL only on a path it knows: the audit file install creates.
-        security.set_path(&config_dir.join(AUDIT_FILE), INHERITED_DACL);
         Self {
             program_dir: program_files.join("tss-gameserver-agent"),
             config_dir,
@@ -246,7 +244,7 @@ fn first_install_creates_everything() {
     assert!(
         h.security
             .creates()
-            .contains(&(h.program_dir.clone(), None)),
+            .contains(&(h.program_dir.clone(), Some("O:BA".to_owned()))),
         "{:?}",
         h.security.creates()
     );
@@ -1003,4 +1001,70 @@ fn failure_after_stop_says_the_service_is_stopped() {
         "{message}"
     );
     assert_eq!(h.setup.state(SERVICE_NAME), Some(ScmState::Stopped));
+}
+
+#[test]
+fn admin_with_user_default_owner_installs_owned_by_administrators() {
+    // Elevated with UAC off (the built-in Administrator): new objects default to the
+    // user's SID as owner, and an inherited creator-owner ACE would map to it.
+    let mut h = Host::new();
+    h.security.creator = Some(USER.to_owned());
+    h.security.set_owner(&h.program_files, TRUSTED_INSTALLER);
+    let first = h.install();
+    assert!(first.result.is_ok(), "{first:?}");
+
+    let owner = |p: &Path| {
+        let sd = agent_host::Security::path_security(&h.security, p)
+            .unwrap()
+            .unwrap();
+        sd.strip_prefix("O:")
+            .unwrap()
+            .split("D:")
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    let logs = h.config_dir.join(LOG_DIR);
+    for path in [&h.config_dir, &logs, &h.program_dir] {
+        assert_eq!(owner(path), "BA", "{}", path.display());
+    }
+    let changes = h.security.changes();
+    for file in [h.new_file(), h.config_dir.join(AUDIT_FILE)] {
+        assert!(
+            changes
+                .iter()
+                .any(|c| matches!(c, Change::CreateFile(p, sddl) if *p == file && sddl.starts_with("O:BA"))),
+            "{}: {changes:?}",
+            file.display()
+        );
+    }
+    // No ACE for the user: the inherited creator-owner ACE became BA.
+    let dacl = h.security.path(&h.program_dir).unwrap();
+    assert!(!dacl.contains(USER), "{dacl}");
+    assert_eq!(std::fs::read(h.target()).unwrap(), b"new build");
+
+    // A rerun finds everything owned by Administrators.
+    let second = h.install();
+    assert!(second.result.is_ok(), "{second:?}");
+}
+
+#[test]
+fn service_marked_for_deletion_says_what_to_close() {
+    for existing in [false, true] {
+        let mut h = Host::new();
+        if existing {
+            h.installed(ScmState::Stopped);
+        }
+        // ERROR_SERVICE_MARKED_FOR_DELETE
+        h.setup.config_error = Some(1072);
+        let report = h.install();
+        assert_eq!(step(&report), Some("service"), "{report:?}");
+        let message = message(&report);
+        assert!(
+            message.contains("still marked for deletion")
+                && message.contains("services.msc")
+                && message.contains("rerun install"),
+            "{message}"
+        );
+    }
 }

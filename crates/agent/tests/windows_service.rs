@@ -1,12 +1,14 @@
 //! The release binary as a real Windows service, end to end: install, start, a verified
 //! handshake with a stand-in tss-page over TLS, a graceful stop, an update, uninstall and
-//! purge. Needs admin (it installs `tss-gameserver-agent` and trusts the test CA machine-wide),
-//! so it's ignored by default; the Windows CI job (elevated, ephemeral) runs it:
-//! `cargo build -p agent --release --locked` then
-//! `cargo nextest run -p agent --test windows_service --locked --run-ignored all`.
+//! purge, which takes back a grant on a dummy service. Needs admin (it installs
+//! `tss-gameserver-agent` and trusts the test CA machine-wide), so it's ignored by default;
+//! the Windows CI job (elevated, ephemeral) runs it:
+//! `cargo build -p agent-test-service --locked`, `cargo build -p agent --release --locked`,
+//! then `cargo nextest run -p agent --test windows_service --locked --run-ignored all`.
 //!
 //! It refuses to run where the service or its Program Files dir already exists, and guards
-//! undo everything it set up (service, program dir, config dir, certificate), also on panic.
+//! undo everything it set up (service, dummy service, program dir, config dir, certificate),
+//! also on panic. On a failure it prints the agent's logs and the service's state first.
 #![cfg(windows)]
 #![allow(clippy::unwrap_used, reason = "tests")]
 
@@ -21,10 +23,12 @@ use std::time::{Duration, Instant};
 
 use agent::cli::SERVICE_RUNNING;
 use agent_host::sddl::writers_outside;
+use agent_host::service_sid::service_sid;
 use agent_host::{
-    SERVICE_NAME, ScmState, Security as _, ServiceSetup as _, WindowsSecurity, WindowsSetup,
+    SERVICE_NAME, ScmState, Security as _, ServiceSetup as _, ServiceSpec, WindowsSecurity,
+    WindowsSetup,
 };
-use agent_protocol::ProtocolVersion;
+use agent_protocol::{ProtocolVersion, ServiceId};
 use base64::Engine as _;
 use ed25519_dalek::VerifyingKey;
 use support::TestServer;
@@ -91,13 +95,49 @@ impl Drop for TrustedCa {
     }
 }
 
+/// Administrators and SYSTEM, as aliases and as SIDs.
+const ADMINS: [&str; 4] = ["BA", "SY", "S-1-5-32-544", "S-1-5-18"];
+
 /// Stops and deletes the service and removes the program dir and the config dir on drop.
+/// When the test failed, first prints the service's state and the agent's log files.
 struct Cleanup {
     config_dir: PathBuf,
 }
 
+impl Cleanup {
+    /// What a failed run leaves to look at, to stderr.
+    fn report(&self) {
+        match WindowsSetup::new().query(SERVICE_NAME) {
+            Ok(Some(s)) => eprintln!(
+                "{SERVICE_NAME}: state {:?}, exit code {:?}",
+                s.state, s.exit_code
+            ),
+            Ok(None) => eprintln!("{SERVICE_NAME}: not installed"),
+            Err(e) => eprintln!("{SERVICE_NAME}: can't query: {e}"),
+        }
+        let logs = self.config_dir.join("logs");
+        let Ok(entries) = std::fs::read_dir(&logs) else {
+            eprintln!("no agent logs in {}", logs.display());
+            return;
+        };
+        for path in entries.filter_map(|e| e.ok().map(|e| e.path())) {
+            match std::fs::read(&path) {
+                Ok(bytes) => eprintln!(
+                    "---- {} ----\n{}",
+                    path.display(),
+                    String::from_utf8_lossy(&bytes)
+                ),
+                Err(e) => eprintln!("---- {}: can't read: {e}", path.display()),
+            }
+        }
+    }
+}
+
 impl Drop for Cleanup {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.report();
+        }
         let setup = WindowsSetup::new();
         if let Err(e) = setup.stop(SERVICE_NAME, STOP_LIMIT) {
             eprintln!("cleanup: stop {SERVICE_NAME}: {e}");
@@ -113,6 +153,145 @@ impl Drop for Cleanup {
             }
         }
     }
+}
+
+/// The name of the dummy service that stands in for a game server `discover` granted.
+const DUMMY: &str = "tss-agent-purge-test";
+
+/// `target/<profile>/tss-test-service.exe`: the nearest folder above this test binary that
+/// holds it (as in `agent-host`'s `windows_scm` test).
+fn test_service_exe() -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    exe.ancestors()
+        .skip(1)
+        .map(|dir| dir.join("tss-test-service.exe"))
+        .find(|path| path.exists())
+        .unwrap_or_else(|| {
+            panic!(
+                "build agent-test-service first: no tss-test-service.exe above {}",
+                exe.display()
+            )
+        })
+}
+
+/// The dummy service, never started; deleted on drop, also when the test fails.
+struct Dummy;
+
+impl Dummy {
+    fn install() -> Self {
+        let setup = WindowsSetup::new();
+        // A run that crashed before its guard dropped may have left it behind; deleting
+        // only marks it, so wait until it's gone.
+        setup.delete(DUMMY).unwrap();
+        let t0 = Instant::now();
+        while !matches!(setup.query(DUMMY), Ok(None)) {
+            assert!(t0.elapsed() < Duration::from_secs(30), "{DUMMY} stays");
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        setup
+            .create(
+                DUMMY,
+                &ServiceSpec {
+                    binary: test_service_exe(),
+                    args: Vec::new(),
+                    display_name: DUMMY.to_owned(),
+                    description: "tss-gameserver-agent's purge test".to_owned(),
+                },
+            )
+            .unwrap();
+        Self
+    }
+
+    /// Adds an allow ACE for the agent's account, as `discover` grants a game server.
+    fn grant() {
+        let dacl = format!("{}(A;;0xb5;;;{})", Self::dacl(), service_sid(SERVICE_NAME));
+        WindowsSecurity
+            .set_service_dacl(&Self::id(), &dacl)
+            .unwrap();
+    }
+
+    fn id() -> ServiceId {
+        ServiceId::try_from(DUMMY).unwrap()
+    }
+
+    fn dacl() -> String {
+        WindowsSecurity.service_dacl(&Self::id()).unwrap()
+    }
+}
+
+impl Drop for Dummy {
+    fn drop(&mut self) {
+        if let Err(e) = WindowsSetup::new().delete(DUMMY) {
+            eprintln!("cleanup: delete {DUMMY}: {e}");
+        }
+    }
+}
+
+/// The rights of an SDDL ACE (hex, or the two-letter codes Windows writes for a service).
+fn mask(rights: &str) -> Option<u32> {
+    if let Some(hex) = rights.strip_prefix("0x") {
+        return u32::from_str_radix(hex, 16).ok();
+    }
+    (0..rights.len()).step_by(2).try_fold(0, |mask, i| {
+        Some(
+            mask | match rights.get(i..i + 2)? {
+                "CC" => 0x1,
+                "DC" => 0x2,
+                "LC" => 0x4,
+                "SW" => 0x8,
+                "RP" => 0x10,
+                "WP" => 0x20,
+                "DT" => 0x40,
+                "LO" => 0x80,
+                "CR" => 0x100,
+                "SD" => 0x1_0000,
+                "RC" => 0x2_0000,
+                "WD" => 0x4_0000,
+                "WO" => 0x8_0000,
+                "FA" => 0x1F_01FF,
+                "GA" => 0x1000_0000,
+                "GX" => 0x2000_0000,
+                "GW" => 0x4000_0000,
+                "GR" => 0x8000_0000,
+                _ => return None,
+            },
+        )
+    })
+}
+
+/// The ACEs of a service DACL that let someone other than Administrators and SYSTEM do
+/// more than query config (`0x1`) and status (`0x4`), enumerate dependents (`0x8`),
+/// interrogate (`0x80`) and read the DACL (`0x20000`). An ACE not understood counts.
+fn service_writers(dacl: &str) -> Vec<String> {
+    const READ: u32 = 0x1 | 0x4 | 0x8 | 0x80 | 0x2_0000;
+    let body = dacl.strip_prefix("D:").unwrap_or(dacl);
+    body.split('(')
+        .skip(1)
+        .filter_map(|ace| ace.strip_suffix(')'))
+        .filter(|ace| match ace.split(';').collect::<Vec<_>>()[..] {
+            ["A", _, rights, _, _, sid] => {
+                !ADMINS.iter().any(|a| a.eq_ignore_ascii_case(sid))
+                    && mask(rights).is_none_or(|m| m & !READ != 0)
+            }
+            [_, _, _, _, _, _] => false,
+            _ => true,
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The names in `dir`, sorted; empty when it doesn't exist.
+fn listing(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir).map_or_else(
+        |_| Vec::new(),
+        |entries| {
+            entries
+                .filter_map(|e| Some(e.ok()?.file_name().to_string_lossy().into_owned()))
+                .collect()
+        },
+    );
+    names.sort();
+    names
 }
 
 struct Run {
@@ -259,6 +438,7 @@ async fn install_start_stop_update_uninstall() {
         program_dir().display()
     );
     release_exe();
+    test_service_exe();
 
     // 1. Trust the test CA.
     let _ca = TrustedCa::import();
@@ -344,13 +524,16 @@ async fn install_start_stop_update_uninstall() {
         ScmState::Stopped
     );
 
-    // 11. (Taken before the purge.) Only Administrators and SYSTEM may write the config dir.
-    let dacl = WindowsSecurity.path_dacl(&dir).unwrap().unwrap();
-    assert_eq!(
-        writers_outside(&dacl, &["BA", "SY", "S-1-5-32-544", "S-1-5-18"]),
-        Vec::<String>::new(),
-        "{dacl}"
-    );
+    // 11. (Taken before the purge.)
+    only_admins_may_change(&dir);
+
+    // A grant for the agent's account on a dummy service, as `discover` makes on a game
+    // server, for the purge to take back.
+    let _dummy = tokio::task::block_in_place(Dummy::install);
+    let before = Dummy::dacl();
+    Dummy::grant();
+    let granted = Dummy::dacl();
+    assert_ne!(granted, before);
 
     // 9. Uninstall: the service and the program dir go, the config dir stays.
     tokio::task::block_in_place(|| {
@@ -360,7 +543,41 @@ async fn install_start_stop_update_uninstall() {
     assert!(!program_dir().exists(), "{}", program_dir().display());
     assert!(dir.join("agent.key").exists());
 
-    // 10. Purge: the config dir goes too.
-    tokio::task::block_in_place(|| agent_ok(&dir, &["uninstall", "--purge"]));
+    // 10.
+    tokio::task::block_in_place(|| purge(&dir, &before, &granted));
+}
+
+/// Only Administrators and SYSTEM may write the config dir or change the service;
+/// interactive users may only query it.
+fn only_admins_may_change(dir: &Path) {
+    let dacl = WindowsSecurity.path_dacl(dir).unwrap().unwrap();
+    assert_eq!(
+        writers_outside(&dacl, &ADMINS),
+        Vec::<String>::new(),
+        "{dacl}"
+    );
+    let id = ServiceId::try_from(SERVICE_NAME).unwrap();
+    let service_dacl = WindowsSecurity.service_dacl(&id).unwrap();
+    assert_eq!(
+        service_writers(&service_dacl),
+        Vec::<String>::new(),
+        "{service_dacl}"
+    );
+}
+
+/// `uninstall --purge --dry-run` changes nothing; `uninstall --purge` takes the dummy's
+/// grant back (its DACL `granted` becomes `before` again) and deletes the config dir.
+fn purge(dir: &Path, before: &str, granted: &str) {
+    let files = listing(dir);
+    let logs = listing(&dir.join("logs"));
+    let dry = agent_ok(dir, &["uninstall", "--purge", "--dry-run"]);
+    assert!(dry.stdout.contains(DUMMY), "{}", dry.stdout);
+    assert_eq!(Dummy::dacl(), granted);
+    assert_eq!(listing(dir), files);
+    assert_eq!(listing(&dir.join("logs")), logs);
+    assert!(!program_dir().exists(), "{}", program_dir().display());
+
+    agent_ok(dir, &["uninstall", "--purge"]);
+    assert_eq!(Dummy::dacl(), before);
     assert!(!dir.exists(), "{}", dir.display());
 }

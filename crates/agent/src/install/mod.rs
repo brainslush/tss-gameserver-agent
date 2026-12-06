@@ -18,7 +18,9 @@ use std::time::Duration;
 
 use agent_host::sddl::writers_outside;
 use agent_host::service_sid::service_sid;
-use agent_host::{SERVICE_NAME, ScmState, Security, ServiceSetup, ServiceSpec};
+use agent_host::{
+    ERROR_SERVICE_MARKED_FOR_DELETE, SERVICE_NAME, ScmState, Security, ServiceSetup, ServiceSpec,
+};
 use agent_protocol::ServiceId;
 
 use crate::audit::AUDIT_FILE;
@@ -46,6 +48,11 @@ const BINARY_WRITERS: [&str; 3] = ["BA", "SY", TRUSTED_INSTALLER];
 
 /// Administrators and SYSTEM, as aliases and as SIDs.
 const ADMINS: [&str; 4] = ["BA", "SY", "S-1-5-32-544", "S-1-5-18"];
+
+/// The owner install gives everything it creates. Without it the token's default owner
+/// would own them: the user's own SID for an administrator with UAC off, which an inherited
+/// creator-owner ACE would also grant full control.
+const OWNER: &str = "O:BA";
 
 /// How long `install` waits for the running service to stop.
 pub const STOP_WAIT: Duration = Duration::from_secs(60);
@@ -202,13 +209,13 @@ fn after_stop<S: Security, P: ServiceSetup>(
     if exists {
         env.setup
             .update(SERVICE_NAME, &spec)
-            .map_err(|e| format!("can't update service {SERVICE_NAME}: {e}"))
+            .map_err(|e| service_error("update", &e))
             .map_err(fail("service"))?;
         lines.push(format!("updated service {SERVICE_NAME}"));
     } else {
         env.setup
             .create(SERVICE_NAME, &spec)
-            .map_err(|e| format!("can't create service {SERVICE_NAME}: {e}"))
+            .map_err(|e| service_error("create", &e))
             .map_err(fail("service"))?;
         lines.push(format!("created service {SERVICE_NAME}"));
     }
@@ -257,6 +264,17 @@ fn elevated(
     }
 }
 
+/// Why the service couldn't be created or updated (`verb`).
+fn service_error(verb: &str, e: &io::Error) -> String {
+    if e.raw_os_error() == Some(ERROR_SERVICE_MARKED_FOR_DELETE) {
+        "the old service is still marked for deletion; close the Services console \
+         (services.msc) and any `sc` sessions, then rerun install"
+            .to_owned()
+    } else {
+        format!("can't {verb} service {SERVICE_NAME}: {e}")
+    }
+}
+
 fn stop_error(e: &io::Error) -> String {
     if e.kind() == io::ErrorKind::TimedOut {
         format!(
@@ -292,10 +310,9 @@ fn config_dir<S: Security, P: ServiceSetup>(
     }
     protected_dir(env.security, dir, &config_dir_dacl(sid), lines)?;
     protected_dir(env.security, &logs, &logs_dacl(sid), lines)?;
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&audit)
+    match env
+        .security
+        .create_file(&audit, &format!("{OWNER}{}", audit_dacl(sid)))
     {
         Ok(_) => lines.push(format!("created {}", audit.display())),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -362,7 +379,7 @@ fn protected_dir(
         set_dacl(security, dir, dacl, lines)
     } else {
         security
-            .create_dir(dir, Some(dacl))
+            .create_dir(dir, Some(&format!("{OWNER}{dacl}")))
             .map_err(|e| format!("can't create {}: {e}", dir.display()))?;
         lines.push(format!("created {}", dir.display()));
         Ok(())
@@ -383,8 +400,8 @@ fn set_dacl(
 }
 
 /// Checks the program dir (or, while missing, its parent) is writable only by
-/// administrators, creates it inheriting, and copies the running binary in unless it is the
-/// target already. Returns the target.
+/// administrators, creates it owned by Administrators and inheriting, and copies the running
+/// binary in unless it is the target already. Returns the target.
 fn binary<S: Security, P: ServiceSetup>(
     env: &Env<'_, S, P>,
     lines: &mut Vec<String>,
@@ -415,7 +432,7 @@ fn binary<S: Security, P: ServiceSetup>(
     }
     if !exists {
         env.security
-            .create_dir(dir, None)
+            .create_dir(dir, Some(OWNER))
             .map_err(|e| format!("can't create {}: {e}", dir.display()))?;
         lines.push(format!("created {}", dir.display()));
     }
@@ -447,7 +464,7 @@ fn binary<S: Security, P: ServiceSetup>(
         }
         _ => {}
     }
-    std::fs::copy(env.exe, &new).map_err(|e| {
+    copy_owned(env.security, env.exe, &new).map_err(|e| {
         let _ = std::fs::remove_file(&new);
         format!("can't copy {} to {}: {e}", env.exe.display(), new.display())
     })?;
@@ -465,6 +482,15 @@ fn binary<S: Security, P: ServiceSetup>(
         target.display()
     ));
     Ok(target)
+}
+
+/// Copies `from` to the new file `to`, created owned by Administrators and inheriting its
+/// DACL (`std::fs::copy` would leave the token's default owner).
+fn copy_owned(security: &impl Security, from: &Path, to: &Path) -> io::Result<()> {
+    let mut source = std::fs::File::open(from)?;
+    let mut target = security.create_file(to, OWNER)?;
+    io::copy(&mut source, &mut target)?;
+    target.sync_all()
 }
 
 /// Whether both paths exist and canonicalize to the same file (ignoring case on Windows).

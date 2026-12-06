@@ -25,23 +25,26 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          $tagVersion = ($TAG -replace '^v', '') -replace '-.*$', ''
+          $tagVersion = ($env:TAG -replace '^v', '') -replace '-.*$', ''
           $meta = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
           $pkgVersion = ($meta.packages | Where-Object { $_.name -eq 'agent' }).version
           if (-not $pkgVersion) { throw "package 'agent' not found" }
           $pkgVersion = $pkgVersion -replace '-.*$', ''
           if ($tagVersion -ne $pkgVersion) {
-            throw "tag $TAG does not match the agent version $pkgVersion"
+            throw "tag $env:TAG does not match the agent version $pkgVersion"
           }
-      - run: cargo build -p agent --release --locked
+      # An explicit target keeps +crt-static off the build scripts and proc macros.
+      - run: cargo build -p agent --release --locked --target x86_64-pc-windows-msvc
       - name: Package
         shell: pwsh
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          $zip = "tss-gameserver-agent-$TAG-windows-x64.zip"
-          New-Item -ItemType Directory -Path stage | Out-Null
-          Copy-Item target/release/tss-gameserver-agent.exe, README.md, docs/install.md -Destination stage
+          $zip = "tss-gameserver-agent-$env:TAG-windows-x64.zip"
+          New-Item -ItemType Directory -Path stage, stage/docs | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/tss-gameserver-agent.exe, README.md -Destination stage
+          # Keep docs/ as a folder so the links in README.md and install.md resolve.
+          Copy-Item docs/install.md, docs/smoke-checklist.md -Destination stage/docs
           if (Test-Path LICENSE) { Copy-Item LICENSE -Destination stage }
           Compress-Archive -Path stage/* -DestinationPath $zip
           $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
@@ -51,7 +54,7 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          $zip = "tss-gameserver-agent-$TAG-windows-x64.zip"
+          $zip = "tss-gameserver-agent-$env:TAG-windows-x64.zip"
           $flags = @()
-          if ($TAG.Contains('-')) { $flags += '--prerelease' }
-          gh release create $TAG --generate-notes @flags $zip "$zip.sha256"
+          if ($env:TAG.Contains('-')) { $flags += '--prerelease' }
+          gh release create $env:TAG --generate-notes @flags $zip "$zip.sha256"

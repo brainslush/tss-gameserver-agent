@@ -28,6 +28,8 @@ pub struct FakeSetup {
     pub observe: Option<PathBuf>,
     /// `stop` fails with this, and leaves the service as it was.
     pub stop_error: Option<io::ErrorKind>,
+    /// `create` and `update` fail with this Win32 code, and change nothing.
+    pub config_error: Option<i32>,
 }
 
 impl FakeSetup {
@@ -77,6 +79,9 @@ impl ServiceSetup for FakeSetup {
 
     fn create(&self, name: &str, spec: &ServiceSpec) -> io::Result<()> {
         self.record(Call::Create(name.to_owned(), spec.clone()));
+        if let Some(code) = self.config_error {
+            return Err(io::Error::from_raw_os_error(code));
+        }
         if self.services.borrow().contains_key(name) {
             return Err(io::Error::from(io::ErrorKind::AlreadyExists));
         }
@@ -86,6 +91,9 @@ impl ServiceSetup for FakeSetup {
 
     fn update(&self, name: &str, spec: &ServiceSpec) -> io::Result<()> {
         self.record(Call::Update(name.to_owned(), spec.clone()));
+        if let Some(code) = self.config_error {
+            return Err(io::Error::from_raw_os_error(code));
+        }
         let mut services = self.services.borrow_mut();
         let service = services
             .get_mut(name)

@@ -16,7 +16,9 @@ mod security;
 pub use security::Security;
 pub mod service_sid;
 mod setup;
-pub use setup::{Installed, RECOVERY, RECOVERY_RESET, ServiceSetup, ServiceSpec};
+pub use setup::{
+    ERROR_SERVICE_MARKED_FOR_DELETE, Installed, RECOVERY, RECOVERY_RESET, ServiceSetup, ServiceSpec,
+};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]

@@ -114,18 +114,23 @@ pub enum Change {
     Service(String, String),
     Path(PathBuf, String),
     Create(PathBuf, Option<String>),
+    CreateFile(PathBuf, String),
 }
 
 #[derive(Debug)]
 pub struct FakeSecurity {
     services: RefCell<BTreeMap<String, String>>,
     paths: RefCell<BTreeMap<String, String>>,
-    /// Path owners; `BA` when not set.
+    /// Path owners; [`FakeSecurity::creator`] when not set.
     owners: RefCell<BTreeMap<String, String>>,
     changes: RefCell<Vec<Change>>,
     pub elevated: bool,
     /// Every set call fails once this many changes have been made.
     pub fail_after: Option<usize>,
+    /// The token's default owner: what a new object gets when its descriptor names no
+    /// owner, and the owner of every path without one set; `BA` when `None`. A user's SID
+    /// models an elevated administrator with UAC off.
+    pub creator: Option<String>,
 }
 
 impl Default for FakeSecurity {
@@ -137,6 +142,7 @@ impl Default for FakeSecurity {
             changes: RefCell::default(),
             elevated: true,
             fail_after: None,
+            creator: None,
         }
     }
 }
@@ -220,7 +226,7 @@ impl FakeSecurity {
     pub fn sets(&self) -> Vec<Change> {
         self.changes()
             .into_iter()
-            .filter(|c| !matches!(c, Change::Create(..)))
+            .filter(|c| !matches!(c, Change::Create(..) | Change::CreateFile(..)))
             .collect()
     }
 
@@ -234,13 +240,43 @@ impl FakeSecurity {
             .collect()
     }
 
-    /// The owner of `path`: as set, or `BA`.
+    /// The owner of `path`: as set, else the creator, else `BA`.
     fn owner(&self, path: &Path) -> String {
         self.owners
             .borrow()
             .get(&key(path))
             .cloned()
+            .or_else(|| self.creator.clone())
             .unwrap_or_else(|| "BA".to_owned())
+    }
+
+    /// Records what a new `path` gets from `sddl`: its owner if it names one, else the
+    /// creator's; its DACL if it has one, else what it inherits from its parent (`default`
+    /// when the parent is unknown).
+    fn created(&self, path: &Path, sddl: Option<&str>, default: &str) {
+        let sddl = sddl.unwrap_or("");
+        let dacl = sddl.find("D:").map(|at| &sddl[at..]);
+        if let Some(owner) = sddl.strip_prefix("O:") {
+            let end = ["G:", "D:", "S:"]
+                .iter()
+                .filter_map(|section| owner.find(section))
+                .min()
+                .unwrap_or(owner.len());
+            self.set_owner(path, &owner[..end]);
+        }
+        let dacl = dacl.map_or_else(
+            || {
+                path.parent()
+                    .filter(|_| path.exists())
+                    .and_then(|parent| self.effective(parent))
+                    .map_or_else(
+                        || default.to_owned(),
+                        |parent| inherit(&parent, path.is_dir(), &self.owner(path)),
+                    )
+            },
+            str::to_owned,
+        );
+        self.set_path(path, &dacl);
     }
 
     /// The DACL of `path`: as set; else, for a path on disk whose parent has one, what it
@@ -310,20 +346,21 @@ impl Security for FakeSecurity {
         if path.is_absolute() {
             std::fs::create_dir_all(path)?;
         }
-        let inherited = match sddl {
-            None => self.effective(path),
-            Some(_) => None,
-        };
-        let sddl = sddl.or(inherited.as_deref()).unwrap_or(DEFAULT_DIR);
-        // A descriptor with an owner (`O:…D:…`): keep the owner apart, as Windows does.
-        match sddl.strip_prefix("O:").and_then(|s| s.split_once("D:")) {
-            Some((owner, dacl)) => {
-                self.set_owner(path, owner);
-                self.set_path(path, &format!("D:{dacl}"));
-            }
-            None => self.set_path(path, sddl),
-        }
+        self.created(path, sddl, DEFAULT_DIR);
         Ok(())
+    }
+
+    fn create_file(&self, path: &Path, sddl: &str) -> io::Result<std::fs::File> {
+        if path.exists() {
+            return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+        }
+        self.record(Change::CreateFile(path.to_owned(), sddl.to_owned()))?;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        self.created(path, Some(sddl), "D:");
+        Ok(file)
     }
 
     fn is_elevated(&self) -> io::Result<bool> {
