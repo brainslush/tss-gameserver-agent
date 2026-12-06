@@ -12,6 +12,11 @@ Do this on the production host after `docs/install.md`, First install. Tick each
 - [ ] **Reboot.** Restart the host. After boot (the service starts delayed), the agent is Running and the panel is connected again without any action.
 - [ ] **Update.** Unzip the same or a newer release and run `install` from an elevated prompt. The output says `key unchanged`, the service is Running again, and the panel shows one disconnect and a reconnect (a normal close, not an abnormal one).
 - [ ] **Crash recovery.** Kill the agent process in Task Manager. The service is Running again within about 10 s (`sc.exe query`), and the log shows the start.
+- [ ] **Process start time source, under `NT SERVICE\tss-gameserver-agent`.** The agent logs nothing about which source it used (a failed `GetProcessTimes` is silent), so compare three times for one running game server. (1) In an elevated PowerShell: `(Get-Process -Name arma3server_x64).StartTime` (add `-Id <pid>` if several run). (2) The start time of the run in the panel. (3) The time in the name of the server's newest RPT in its log directory (`arma3server_x64_YYYY-MM-DD_HH-MM-SS.rpt`, host local time). Then read the answer:
+  - The panel matches (1) and differs from (3) by a second or more: the agent reads the start time with `GetProcessTimes` under the service account. Good.
+  - The panel matches (3) to the second and differs from (1): `GetProcessTimes` failed (probably access denied for that process), and the RPT name time is the fallback. Also fine: it is accurate to about a second. Note the service and its account on #9.
+  - All three agree to the second: this server cannot tell the two apart. Repeat with a server whose RPT was created a few seconds after the process started (a restart with many mods shows it), or accept either result.
+  - The panel matches neither: a real bug (time zone or DST handling). Record all three values and the service.
 - [ ] **GetProcessTimes on LocalSystem processes** (issue #9). For a game server that runs as LocalSystem, the panel shows a plausible uptime. If it shows none or a wrong value, note which service and what the panel showed, and report it on #9.
 - [ ] **Permissions, as a non-admin user.** Each of these must fail with access denied:
   - writing a file in `C:\ProgramData\tss-gameserver-agent\`;

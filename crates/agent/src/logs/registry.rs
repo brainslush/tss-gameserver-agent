@@ -578,6 +578,30 @@ where
         monitor: &MonitorHandle,
         pushes: broadcast::Sender<Push>,
     ) -> (Arc<Self>, RegistryTasks) {
+        Self::spawn_with(host, topo, config, monitor, pushes, false).await
+    }
+
+    /// Test hook: [`Registry::spawn`], but the events task ends after its first event, as if
+    /// it had died.
+    #[doc(hidden)]
+    pub async fn spawn_with_dying_events(
+        host: Arc<H>,
+        topo: Arc<Topology>,
+        config: &Config,
+        monitor: &MonitorHandle,
+        pushes: broadcast::Sender<Push>,
+    ) -> (Arc<Self>, RegistryTasks) {
+        Self::spawn_with(host, topo, config, monitor, pushes, true).await
+    }
+
+    async fn spawn_with(
+        host: Arc<H>,
+        topo: Arc<Topology>,
+        config: &Config,
+        monitor: &MonitorHandle,
+        pushes: broadcast::Sender<Push>,
+        events_end_after_first: bool,
+    ) -> (Arc<Self>, RegistryTasks) {
         // Subscribed before the first listing, so no change is missed.
         let events = monitor.dir_events();
         let registry = Arc::new_cyclic(|me| Self {
@@ -630,7 +654,11 @@ where
                 }
             });
         }
-        let events = tokio::spawn(Self::react(Arc::downgrade(&registry), events));
+        let events = tokio::spawn(Self::react(
+            Arc::downgrade(&registry),
+            events,
+            events_end_after_first,
+        ));
         let follow = tokio::spawn(Self::follow(
             Arc::downgrade(&registry),
             config.follow_interval(),
@@ -1321,7 +1349,11 @@ where
     // ---- Updates and tails ---------------------------------------------------------------
 
     /// Re-lists on the monitor's directory events.
-    async fn react(me: Weak<Self>, mut events: broadcast::Receiver<DirEvent>) {
+    async fn react(
+        me: Weak<Self>,
+        mut events: broadcast::Receiver<DirEvent>,
+        end_after_first: bool,
+    ) {
         loop {
             let event = events.recv().await;
             let Some(registry) = me.upgrade() else {
@@ -1337,6 +1369,9 @@ where
                     }
                 }
                 Err(broadcast::error::RecvError::Closed) => return,
+            }
+            if end_after_first {
+                return;
             }
         }
     }

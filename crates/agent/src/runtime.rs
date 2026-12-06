@@ -39,6 +39,13 @@ pub struct Supervised {
 }
 
 impl Supervised {
+    /// Test hook: supervises the given tasks as [`start`] would.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn new(monitor: JoinHandle<()>, registry: RegistryTasks) -> Self {
+        Self { monitor, registry }
+    }
+
     /// Resolves when the first task ends, naming it.
     pub async fn died(self) -> TaskDied {
         let Self {
