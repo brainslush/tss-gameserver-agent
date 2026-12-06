@@ -215,29 +215,32 @@ fn revoke_and_delete<S: Security, P: ServiceSetup, H: HostBackend>(
         .service_listing()
         .map_err(|e| format!("can't list the services: {e}"))
         .map_err(fail("revoke"))?;
-    if !listing.unreadable.is_empty() {
-        lines.push(format!(
-            "skip {} services whose name or config can't be read (not checked): {}",
-            listing.unreadable.len(),
-            listing.unreadable.join(", ")
-        ));
-    }
     let sid = service_sid(SERVICE_NAME);
     let plan = acl::plan(env.security, &sid, &none(), &baseline, &listing.services)
         .map_err(fail("revoke"))?;
     lines.extend(plan.kept.iter().cloned());
-    if !plan.unreadable.is_empty() {
-        lines.push(format!(
-            "skip {} services whose permissions can't be read (not revoked): {}",
-            plan.unreadable.len(),
-            plan.unreadable.join(", ")
-        ));
-    }
     let blocking = blocking(
         env.config_dir,
         &baseline,
         listing.unreadable.iter().chain(&plan.unreadable),
         lines,
+    );
+    // Every unreadable service is printed: those that block the purge one by one, the
+    // others as skipped.
+    for name in &blocking {
+        lines.push(format!("can't read {name} (not revoked; blocks the purge)"));
+    }
+    skipped(
+        lines,
+        "whose name or config can't be read (not checked)",
+        &listing.unreadable,
+        &blocking,
+    );
+    skipped(
+        lines,
+        "whose permissions can't be read (not revoked)",
+        &plan.unreadable,
+        &blocking,
     );
     let config_dir = env.config_dir.display();
     let keep = keep_reasons(env.config_dir, &file, unreadable, &blocking);
@@ -287,6 +290,22 @@ fn revoke_and_delete<S: Security, P: ServiceSetup, H: HostBackend>(
         }
     }
     Ok(())
+}
+
+/// Prints `names` not in `blocking` as skipped services `what`.
+fn skipped(lines: &mut Vec<String>, what: &str, names: &[String], blocking: &[String]) {
+    let names: Vec<&str> = names
+        .iter()
+        .filter(|n| !blocking.contains(n))
+        .map(String::as_str)
+        .collect();
+    if !names.is_empty() {
+        lines.push(format!(
+            "skip {} services {what}: {}",
+            names.len(),
+            names.join(", ")
+        ));
+    }
 }
 
 /// `discovered.toml` (or none), and whether it is there but unreadable. Prints why when it

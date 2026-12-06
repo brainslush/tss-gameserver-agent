@@ -68,4 +68,12 @@ impl Security for WindowsSecurity {
     fn is_elevated(&self) -> io::Result<bool> {
         ffi::is_elevated()
     }
+
+    fn token_user(&self) -> io::Result<String> {
+        ffi::token_user()
+    }
+
+    fn set_path_owner(&self, path: &Path, owner: &str) -> io::Result<()> {
+        ffi::set_path_owner(path, owner)
+    }
 }

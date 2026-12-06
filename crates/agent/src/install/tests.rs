@@ -959,7 +959,7 @@ fn non_admin_owned_config_dir_refuses_before_any_change() {
         let message = message(&report);
         assert!(
             message.contains(&h.config_dir.display().to_string())
-                && message.contains("owned by a non-admin; delete it and rerun install"),
+                && message.contains(&refusal(&h.config_dir, owner)),
             "{message}"
         );
         assert_eq!(h.security.changes(), [], "{owner}");
@@ -1121,7 +1121,7 @@ fn purge_fails_on_an_unreadable_discovered_service() {
         let dry = h.uninstall(true, true);
         assert_eq!(step(&dry), Some("revoke"), "{agent_toml}: {dry:?}");
         assert_eq!(h.security.changes(), changes, "{agent_toml}");
-        assert!(has(&dry, "TSS-HC1"), "{:?}", dry.lines);
+        assert_blocks(&dry, "TSS-HC1");
 
         let report = h.uninstall(true, false);
         assert_eq!(step(&report), Some("revoke"), "{agent_toml}: {report:?}");
@@ -1129,7 +1129,7 @@ fn purge_fails_on_an_unreadable_discovered_service() {
         assert!(message(&report).contains("TSS-HC1"), "{}", message(&report));
         assert!(h.config_dir.is_dir());
         assert!(h.config_dir.join(DISCOVERED_FILE).is_file());
-        assert!(has(&report, "TSS-HC1"), "{:?}", report.lines);
+        assert_blocks(&report, "TSS-HC1");
         assert!(
             !has(&report, &format!("deleted {}", h.config_dir.display())),
             "{:?}",
@@ -1155,7 +1155,7 @@ fn purge_fails_on_an_unreadable_dacl_of_an_allowlisted_service() {
     assert!(message(&report).contains("ASG-HC1"), "{}", message(&report));
     assert!(h.config_dir.is_dir());
     assert!(h.config_dir.join(DISCOVERED_FILE).is_file());
-    assert!(has(&report, "ASG-HC1"), "{:?}", report.lines);
+    assert_blocks(&report, "ASG-HC1");
     // The grants that could be read are taken back all the same.
     for s in GRANTED {
         assert!(!has_agent_grant(&h.security.service(s).unwrap()), "{s}");
@@ -1203,10 +1203,7 @@ fn non_admin_owned_agent_toml_refuses() {
         let report = h.install();
         assert_eq!(step(&report), Some("config dir"), "{name}: {report:?}");
         let message = message(&report);
-        assert!(
-            message.contains(&path.display().to_string()) && message.contains("non-admin"),
-            "{message}"
-        );
+        assert!(message.contains(&refusal(&path, USER)), "{message}");
         assert_eq!(h.security.changes(), [], "{name}");
         assert!(!h.config_dir.join(KEY_FILE).exists());
     }
@@ -1261,4 +1258,71 @@ fn purge_dry_run_with_unreadable_baseline_fails() {
     let real = h.uninstall(true, false);
     assert_eq!(step(&real), Some("revoke"), "{real:?}");
     assert_eq!(message(&dry), message(&real));
+}
+
+/// The refusal for `path` owned by the non-admin `sid`.
+fn refusal(path: &Path, sid: &str) -> String {
+    let path = path.display();
+    format!(
+        "{path} is owned by a non-admin ({sid}); inspect it, then take ownership with \
+         icacls \"{path}\" /setowner *S-1-5-32-544 or delete it, and rerun install"
+    )
+}
+
+/// `name` is printed as blocking the purge, not as skipped.
+fn assert_blocks(report: &Report, name: &str) {
+    let line = format!("can't read {name} (not revoked; blocks the purge)");
+    assert!(report.lines.contains(&line), "{line}: {:?}", report.lines);
+    assert!(
+        !report
+            .lines
+            .iter()
+            .any(|l| l.starts_with("skip ") && l.contains(name)),
+        "{:?}",
+        report.lines
+    );
+}
+
+#[test]
+fn user_owned_agent_toml_from_the_installer_is_reset_to_administrators() {
+    // Elevated with UAC off: a hand-written agent.toml is owned by the installing account.
+    let mut h = Host::new();
+    h.security.user = Some(USER.to_owned());
+    std::fs::create_dir(&h.config_dir).unwrap();
+    h.security.set_path(&h.config_dir, &config_dacl());
+    let agent = h.config_dir.join("agent.toml");
+    std::fs::write(&agent, b"x").unwrap();
+    h.security.set_owner(&agent, USER);
+    let report = h.install();
+    assert!(report.result.is_ok(), "{report:?}");
+    let sd = agent_host::Security::path_security(&h.security, &agent)
+        .unwrap()
+        .unwrap();
+    assert!(sd.starts_with("O:BAD:"), "{sd}");
+    let line = format!(
+        "owner of {} set to Administrators (was the installing account)",
+        agent.display()
+    );
+    assert!(report.lines.contains(&line), "{line}: {:?}", report.lines);
+
+    // Another account's file still refuses, before any change.
+    let mut h = Host::new();
+    h.security.user = Some(USER.to_owned());
+    std::fs::create_dir(&h.config_dir).unwrap();
+    h.security.set_path(&h.config_dir, &config_dacl());
+    let other = "S-1-5-21-1-2-3-1002";
+    let notes = h.config_dir.join("notes.txt");
+    std::fs::write(&notes, b"x").unwrap();
+    h.security.set_owner(&notes, other);
+    let agent = h.config_dir.join("agent.toml");
+    std::fs::write(&agent, b"x").unwrap();
+    h.security.set_owner(&agent, USER);
+    let report = h.install();
+    assert_eq!(step(&report), Some("config dir"), "{report:?}");
+    assert!(
+        message(&report).contains(&refusal(&notes, other)),
+        "{}",
+        message(&report)
+    );
+    assert_eq!(h.security.changes(), []);
 }

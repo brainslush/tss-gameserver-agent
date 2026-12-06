@@ -297,22 +297,7 @@ fn config_dir<S: Security, P: ServiceSetup>(
     let dir = env.config_dir;
     let logs = dir.join(LOG_DIR);
     let audit = dir.join(AUDIT_FILE);
-    // A non-admin owner could undo the DACLs set below, so check before changing anything:
-    // the dir, `logs\`, the audit file and every other top-level entry (`agent.toml`,
-    // `discovered.toml`, ...). Not recursive: the agent's account writes its own files
-    // under `logs\`.
-    let mut paths = vec![dir.to_owned(), logs.clone(), audit.clone()];
-    paths.extend(top_level(dir)?);
-    for path in &paths {
-        if let Some(owner) = owner_of(env.security, path)?
-            && !ADMINS.iter().any(|a| a.eq_ignore_ascii_case(&owner))
-        {
-            return Err(format!(
-                "{} is owned by a non-admin; delete it and rerun install",
-                path.display()
-            ));
-        }
-    }
+    owners(env.security, dir, lines)?;
     protected_dir(env.security, dir, &config_dir_dacl(sid), lines)?;
     protected_dir(env.security, &logs, &logs_dacl(sid), lines)?;
     match env
@@ -324,6 +309,68 @@ fn config_dir<S: Security, P: ServiceSetup>(
         Err(e) => return Err(format!("can't create {}: {e}", audit.display())),
     }
     set_dacl(env.security, &audit, &audit_dacl(sid), lines)
+}
+
+/// Checks the owners of the config dir and its top-level entries (`logs\`, the audit file,
+/// `agent.toml`, `discovered.toml`, anything else) before anything is changed: a non-admin
+/// owner could undo the DACLs install sets. Not recursive: the agent's account writes its
+/// own files under `logs\`.
+///
+/// An entry owned by the installing account (an administrator with UAC off writes files
+/// owned by its own SID) is given to Administrators, as everything else here is. That is
+/// safe: install runs only elevated, so that account is an administrator right now, and no
+/// one else can make a file owned by another account's SID without `SeRestorePrivilege`.
+/// Any other non-admin owner refuses.
+fn owners(security: &impl Security, dir: &Path, lines: &mut Vec<String>) -> Result<(), String> {
+    // `logs\` and the audit file by name too: they are checked even when not listed.
+    let mut entries = vec![dir.join(LOG_DIR), dir.join(AUDIT_FILE)];
+    for path in top_level(dir)? {
+        if !entries.contains(&path) {
+            entries.push(path);
+        }
+    }
+    let mut reset = Vec::new();
+    let mut installer = None;
+    let checked = std::iter::once((dir, false)).chain(entries.iter().map(|p| (p.as_path(), true)));
+    for (path, entry) in checked {
+        let Some(owner) = owner_of(security, path)? else {
+            continue;
+        };
+        if ADMINS.iter().any(|a| a.eq_ignore_ascii_case(&owner)) {
+            continue;
+        }
+        if entry {
+            if installer.is_none() {
+                installer = Some(
+                    security
+                        .token_user()
+                        .map_err(|e| format!("can't read the installing account: {e}"))?,
+                );
+            }
+            if installer
+                .as_deref()
+                .is_some_and(|i| i.eq_ignore_ascii_case(&owner))
+            {
+                reset.push(path);
+                continue;
+            }
+        }
+        let shown = path.display();
+        return Err(format!(
+            "{shown} is owned by a non-admin ({owner}); inspect it, then take ownership with \
+             icacls \"{shown}\" /setowner *S-1-5-32-544 or delete it, and rerun install"
+        ));
+    }
+    for path in reset {
+        security
+            .set_path_owner(path, "BA")
+            .map_err(|e| format!("can't set the owner of {}: {e}", path.display()))?;
+        lines.push(format!(
+            "owner of {} set to Administrators (was the installing account)",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 /// The entries directly in `dir`; none while it doesn't exist.
