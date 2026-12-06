@@ -6,12 +6,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent::dispatch::{Handler, Unsupported};
+use agent::backoff::Timings;
+use agent::dispatch::{CLOSE_WAIT, Handler, Unsupported};
 use agent::key::AgentKey;
 use agent_protocol::{
     Actor, Frame, ProtocolVersion, Push, RefuseReason, Request, RequestId, Response,
 };
-use support::{ServerConn, TestServer, eventually, start_agent};
+use support::{ServerConn, TIMINGS, TestServer, eventually, start_agent, start_agent_with};
 use tokio::sync::mpsc;
 use url::Url;
 
@@ -322,4 +323,88 @@ async fn connection_end_tells_the_handler() {
     let ended = Arc::new(AtomicUsize::new(0));
     let _agent = start_agent(server.url(), key, Counting(Arc::clone(&ended)));
     assert!(eventually(LIMIT, || ended.load(Ordering::SeqCst) >= 1).await);
+}
+
+#[tokio::test]
+async fn shutdown_sends_close_and_returns() {
+    let key = AgentKey::generate().unwrap();
+    let vk = key.verifying_key();
+    let (serving_tx, mut serving) = mpsc::unbounded_channel();
+    let (closed_tx, mut closed) = mpsc::unbounded_channel();
+    let server = TestServer::start(move |mut conn, _| {
+        let serving_tx = serving_tx.clone();
+        let closed_tx = closed_tx.clone();
+        async move {
+            assert!(conn.authenticate(&vk, V1).await);
+            // A ping means the agent is past the handshake and serving.
+            assert!(conn.await_ping().await);
+            let _ = serving_tx.send(());
+            let _ = closed_tx.send(conn.expect_close().await);
+        }
+    })
+    .await;
+    let mut agent = start_agent(server.url(), key, Unsupported);
+    tokio::time::timeout(LIMIT, serving.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        agent
+            .stops_within(CLOSE_WAIT + Duration::from_secs(1))
+            .await,
+        "run kept going after shutdown"
+    );
+    let got_close = tokio::time::timeout(LIMIT, closed.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(got_close, "the page never got the agent's Close");
+    assert_eq!(server.connections().len(), 1);
+}
+
+#[tokio::test]
+async fn shutdown_during_backoff_returns_promptly() {
+    // A port nobody listens on: every connect is refused.
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let url = Url::parse(&format!("wss://127.0.0.1:{port}/agent/ws")).unwrap();
+    let timings = Timings {
+        backoff_base: Duration::from_secs(60),
+        backoff_max: Duration::from_secs(60),
+        ..TIMINGS
+    };
+    let mut agent = start_agent_with(url, AgentKey::generate().unwrap(), Unsupported, timings);
+    // Long enough for the first refused connect; the agent is now waiting to retry.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        agent.stops_within(Duration::from_secs(1)).await,
+        "run kept sleeping through shutdown"
+    );
+}
+
+#[tokio::test]
+async fn peer_close_is_answered() {
+    let key = AgentKey::generate().unwrap();
+    let vk = key.verifying_key();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let server = TestServer::start(move |mut conn, _| {
+        let tx = tx.clone();
+        async move {
+            assert!(conn.authenticate(&vk, V1).await);
+            assert!(conn.await_ping().await);
+            let _ = tx.send(conn.close_expecting_reply().await);
+        }
+    })
+    .await;
+    let _agent = start_agent(server.url(), key, Unsupported);
+    let answered = tokio::time::timeout(LIMIT, rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        answered,
+        "the agent dropped the socket without answering Close"
+    );
 }

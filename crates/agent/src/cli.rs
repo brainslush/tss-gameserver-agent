@@ -17,6 +17,7 @@ use crate::key::{AgentKey, KEY_FILE};
 use crate::logging::{self, LogOutput};
 use crate::runtime;
 use crate::session::{self, SessionSettings};
+use crate::shutdown::Shutdown;
 
 /// The TSS game-server agent.
 #[derive(Debug, Parser)]
@@ -191,7 +192,10 @@ where
     H::File: 'static,
 {
     let (handler, pushes) = runtime::start(host, config, dir, clock, build).await?;
-    match session::run(settings, key, handler, pushes).await {}
+    // Never triggered: Ctrl+C is wired to it in a later change.
+    let (_trigger, shutdown) = Shutdown::new();
+    session::run(settings, key, handler, pushes, shutdown).await;
+    Ok(())
 }
 
 fn config_dir(given: Option<PathBuf>) -> Result<PathBuf, String> {

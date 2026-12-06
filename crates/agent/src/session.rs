@@ -1,6 +1,5 @@
 //! The reconnect loop: connect, authenticate, serve, wait, again.
 
-use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,8 +11,9 @@ use url::Url;
 use crate::auth::{HandshakeError, handshake};
 use crate::backoff::{Backoff, Timings, jitter_unit};
 use crate::conn::connect;
-use crate::dispatch::{Handler, serve};
+use crate::dispatch::{Handler, ServeEnd, serve};
 use crate::key::AgentKey;
+use crate::shutdown::Shutdown;
 
 /// Everything the loop needs besides the key and the handler.
 pub struct SessionSettings {
@@ -33,6 +33,8 @@ enum Outcome {
     Refused,
     /// Anything else; `healthy` if it stayed authenticated for `stable_after`.
     Ended { healthy: bool },
+    /// The agent is shutting down.
+    Shutdown,
 }
 
 /// Why a connection could not be opened and authenticated.
@@ -42,17 +44,21 @@ enum OpenError {
     Failed(String),
 }
 
-/// Connects, authenticates and serves, forever.
+/// Connects, authenticates and serves, again and again, until `shutdown`. A served
+/// connection is closed gracefully (see [`serve`]); a connect, a handshake or a wait before
+/// reconnecting is abandoned at once.
 pub async fn run<H: Handler>(
     settings: SessionSettings,
     key: AgentKey,
     handler: Arc<H>,
     pushes: broadcast::Sender<Push>,
-) -> Infallible {
+    mut shutdown: Shutdown,
+) {
     let timings = settings.timings;
     let mut backoff = Backoff::new(timings.backoff_base, timings.backoff_max);
     loop {
-        let wait = match attempt(&settings, &key, &handler, &pushes).await {
+        let wait = match attempt(&settings, &key, &handler, &pushes, &shutdown).await {
+            Outcome::Shutdown => break,
             Outcome::Refused => timings.refused_retry,
             Outcome::Ended { healthy } => {
                 if healthy {
@@ -62,8 +68,12 @@ pub async fn run<H: Handler>(
             }
         };
         tracing::info!(wait_ms = millis(wait), "reconnecting");
-        tokio::time::sleep(wait).await;
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            () = shutdown.wait() => break,
+        }
     }
+    tracing::info!("session stopped");
 }
 
 async fn attempt<H: Handler>(
@@ -71,9 +81,10 @@ async fn attempt<H: Handler>(
     key: &AgentKey,
     handler: &Arc<H>,
     pushes: &broadcast::Sender<Push>,
+    shutdown: &Shutdown,
 ) -> Outcome {
     let timings = &settings.timings;
-    let opened = tokio::time::timeout(timings.handshake_timeout, async {
+    let open = tokio::time::timeout(timings.handshake_timeout, async {
         let mut ws = connect(&settings.url, &settings.tls)
             .await
             .map_err(|e| OpenError::Failed(e.to_string()))?;
@@ -87,8 +98,14 @@ async fn attempt<H: Handler>(
             ) => Err(OpenError::Refused(e)),
             Err(e) => Err(OpenError::Failed(e.to_string())),
         }
-    })
-    .await;
+    });
+    let opened = {
+        let mut shutdown = shutdown.clone();
+        tokio::select! {
+            opened = open => opened,
+            () = shutdown.wait() => return Outcome::Shutdown,
+        }
+    };
     let ws = match opened {
         Err(_) => {
             tracing::warn!(
@@ -109,9 +126,20 @@ async fn attempt<H: Handler>(
     };
     tracing::info!(url = %settings.url, "connected and authenticated");
     let since = Instant::now();
-    let end = serve(ws, Arc::clone(handler), pushes.subscribe(), timings).await;
-    tracing::warn!(?end, "connection ended");
+    let end = serve(
+        ws,
+        Arc::clone(handler),
+        pushes.subscribe(),
+        timings,
+        shutdown.clone(),
+    )
+    .await;
     handler.disconnected();
+    if end == ServeEnd::Shutdown {
+        tracing::info!("connection closed for shutdown");
+        return Outcome::Shutdown;
+    }
+    tracing::warn!(?end, "connection ended");
     Outcome::Ended {
         healthy: since.elapsed() >= timings.stable_after,
     }
