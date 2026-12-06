@@ -15,10 +15,14 @@ pub mod sddl;
 mod security;
 pub use security::Security;
 pub mod service_sid;
+mod setup;
+pub use setup::{
+    ERROR_SERVICE_MARKED_FOR_DELETE, Installed, RECOVERY, RECOVERY_RESET, ServiceSetup, ServiceSpec,
+};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{WindowsHost, WindowsSecurity};
+pub use windows::{WindowsHost, WindowsSecurity, WindowsSetup};
 
 /// The agent's Windows service name; its virtual account is `NT SERVICE\tss-gameserver-agent`.
 pub const SERVICE_NAME: &str = "tss-gameserver-agent";

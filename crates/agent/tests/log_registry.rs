@@ -257,7 +257,7 @@ async fn setup_gated(prepare: impl FnOnce(&MockHost), gate_setup: impl FnOnce(&G
     let topo = Arc::new(Topology::from_config(&config));
     let (pushes, rx) = broadcast::channel(1024);
     // The monitor reads the plain host: the gate is for the registry's reads only.
-    let monitor = monitor::spawn(
+    let (monitor, _task) = monitor::spawn(
         Arc::new(host.clone()),
         Arc::clone(&topo),
         config.allowlist().clone(),
@@ -269,7 +269,7 @@ async fn setup_gated(prepare: impl FnOnce(&MockHost), gate_setup: impl FnOnce(&G
     .unwrap();
     let opens_before = gate.opens.lock().unwrap().len();
     gate_setup(&gate);
-    let registry = Registry::spawn(gated, topo, &config, &monitor, pushes).await;
+    let (registry, _tasks) = Registry::spawn(gated, topo, &config, &monitor, pushes).await;
     Setup {
         host,
         gate,

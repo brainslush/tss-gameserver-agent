@@ -38,12 +38,22 @@ pub trait Security {
     /// When `dacl` isn't valid SDDL or the DACL can't be written.
     fn set_path_dacl(&self, path: &Path, dacl: &str) -> io::Result<()>;
 
-    /// Creates a directory: with `sddl` as its whole descriptor, or inheriting from its
-    /// parent when `None`. Parents must exist.
+    /// Creates a directory: with `sddl` as its descriptor, or inheriting from its parent
+    /// when `None`. A part `sddl` leaves out comes from the defaults: no `D:` means the DACL
+    /// is inherited, so `O:BA` alone only sets the owner. Parents must exist.
     ///
     /// # Errors
     /// When it exists already, a parent is missing, or `sddl` isn't valid.
     fn create_dir(&self, path: &Path, sddl: Option<&str>) -> io::Result<()>;
+
+    /// Creates a new file for writing with `sddl` as its descriptor from the start. A part
+    /// `sddl` leaves out comes from the defaults: no `D:` means the DACL is inherited from
+    /// the parent, so `O:BA` alone only sets the owner.
+    ///
+    /// # Errors
+    /// When it exists already, the parent is missing, `sddl` isn't valid, or the token may
+    /// not set the owner it names.
+    fn create_file(&self, path: &Path, sddl: &str) -> io::Result<std::fs::File>;
 
     /// Whether this process runs elevated.
     ///

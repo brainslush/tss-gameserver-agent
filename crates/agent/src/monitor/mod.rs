@@ -24,6 +24,7 @@ use agent_protocol::{
     ServiceRole, ServiceState, ServiceStatus, Snapshot, UnixMillis,
 };
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
 use tokio::time::{MissedTickBehavior, interval};
 
 use facts::{Fetched, Inputs, Svc, fetch};
@@ -182,7 +183,8 @@ struct Monitor<H: HostBackend> {
 }
 
 /// Starts the monitor: reads every watched service once (so the first snapshot is complete),
-/// subscribes to host events, and runs the loop on a task.
+/// subscribes to host events, and runs the loop on a task. Returns the handle and the task,
+/// which runs until the process ends: if it ends, the monitor has died (a panic).
 ///
 /// # Errors
 /// When the host's event subscription can't be set up.
@@ -193,7 +195,7 @@ pub async fn spawn<H>(
     settings: Settings,
     clock: Arc<dyn Clock>,
     pushes: broadcast::Sender<Push>,
-) -> Result<MonitorHandle, HostError>
+) -> Result<(MonitorHandle, JoinHandle<()>), HostError>
 where
     H: HostBackend + 'static,
     H::File: 'static,
@@ -244,16 +246,17 @@ where
     monitor.ask_a2s().await;
     monitor.check_drift().await;
     monitor.publish(true);
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let _watch = host_watch;
         monitor.run(settings, events, recheck_rx).await;
     });
-    Ok(MonitorHandle {
+    let handle = MonitorHandle {
         table: table_rx,
         recheck: recheck_tx,
         lines,
         dirs,
-    })
+    };
+    Ok((handle, task))
 }
 
 /// Runs a blocking host call off the async threads.

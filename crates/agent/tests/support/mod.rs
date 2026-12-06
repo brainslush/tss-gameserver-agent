@@ -14,6 +14,7 @@ use agent::backoff::Timings;
 use agent::dispatch::Handler;
 use agent::key::AgentKey;
 use agent::session::{self, SessionSettings};
+use agent::shutdown::{Shutdown, ShutdownTrigger};
 use agent_protocol::{
     Frame, Nonce, ProtocolVersion, Push, RefuseReason, decode, encode, signature_payload,
 };
@@ -103,6 +104,41 @@ impl ServerConn {
             .await;
             false
         }
+    }
+
+    /// Reads until the agent's first ping, which shows it is serving the connection.
+    pub async fn await_ping(&mut self) -> bool {
+        loop {
+            match self.ws.next().await {
+                Some(Ok(Message::Ping(_))) => return true,
+                Some(Ok(Message::Close(_)) | Err(_)) | None => return false,
+                Some(Ok(_)) => {}
+            }
+        }
+    }
+
+    /// Reads until the agent's Close (true) or the end of the connection without one
+    /// (false), then keeps reading so the reply goes out and the socket ends.
+    pub async fn expect_close(&mut self) -> bool {
+        loop {
+            match self.ws.next().await {
+                Some(Ok(Message::Close(_))) => {
+                    while let Some(Ok(_)) = self.ws.next().await {}
+                    return true;
+                }
+                Some(Err(_)) | None => return false,
+                Some(Ok(_)) => {}
+            }
+        }
+    }
+
+    /// Sends Close and reports whether the agent answered with its own Close before the
+    /// connection ended.
+    pub async fn close_expecting_reply(&mut self) -> bool {
+        if self.ws.close(None).await.is_err() {
+            return false;
+        }
+        self.expect_close().await
     }
 
     /// Keeps reading (so pings are answered) until the agent goes away.
@@ -217,7 +253,16 @@ pub fn test_tls() -> native_tls::TlsConnector {
 /// A running agent; aborted on drop.
 pub struct RunningAgent {
     pub pushes: broadcast::Sender<Push>,
+    shutdown: ShutdownTrigger,
     task: JoinHandle<()>,
+}
+
+impl RunningAgent {
+    /// Triggers shutdown; true if `session::run` returned within `limit`.
+    pub async fn stops_within(&mut self, limit: Duration) -> bool {
+        self.shutdown.trigger();
+        tokio::time::timeout(limit, &mut self.task).await.is_ok()
+    }
 }
 
 impl Drop for RunningAgent {
@@ -227,21 +272,35 @@ impl Drop for RunningAgent {
 }
 
 pub fn start_agent<H: Handler>(url: Url, key: AgentKey, handler: H) -> RunningAgent {
+    start_agent_with(url, key, handler, TIMINGS)
+}
+
+pub fn start_agent_with<H: Handler>(
+    url: Url,
+    key: AgentKey,
+    handler: H,
+    timings: Timings,
+) -> RunningAgent {
     let (pushes, _) = broadcast::channel(16);
     let settings = SessionSettings {
         url,
         site_host: "localhost".to_owned(),
         tls: test_tls(),
-        timings: TIMINGS,
+        timings,
         build: "test".to_owned(),
     };
+    let (trigger, shutdown) = Shutdown::new();
     let task = tokio::spawn({
         let pushes = pushes.clone();
         async move {
-            let _ = session::run(settings, key, Arc::new(handler), pushes).await;
+            session::run(settings, key, Arc::new(handler), pushes, shutdown).await;
         }
     });
-    RunningAgent { pushes, task }
+    RunningAgent {
+        pushes,
+        shutdown: trigger,
+        task,
+    }
 }
 
 /// Polls `check` every 10 ms until it is true or `limit` passes.

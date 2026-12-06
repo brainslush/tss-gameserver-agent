@@ -61,6 +61,10 @@ impl Security for WindowsSecurity {
         ffi::create_dir(path, sddl)
     }
 
+    fn create_file(&self, path: &Path, sddl: &str) -> io::Result<std::fs::File> {
+        ffi::create_new_with_sddl(path, sddl)
+    }
+
     fn is_elevated(&self) -> io::Result<bool> {
         ffi::is_elevated()
     }

@@ -48,6 +48,7 @@ use agent_protocol::{
     SubscriptionId, TailEnd, UnixMillis,
 };
 use tokio::sync::{Semaphore, broadcast, watch};
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio::time::{MissedTickBehavior, interval};
 
@@ -552,6 +553,15 @@ pub struct Registry<H: HostBackend + 'static> {
     old_builds: Arc<Semaphore>,
 }
 
+/// The registry's long-running tasks. Each ends only when the registry is dropped, when the
+/// monitor's directory events end, or when it dies (a panic outside an update).
+pub struct RegistryTasks {
+    /// The updater: reads on in the current files on every follow tick.
+    pub follow: JoinHandle<()>,
+    /// The reaction to the monitor's directory events: re-lists on created and removed files.
+    pub events: JoinHandle<()>,
+}
+
 impl<H> Registry<H>
 where
     H: HostBackend + 'static,
@@ -560,14 +570,14 @@ where
     /// Lists every source, starts indexing the current files (servers first,
     /// [`STARTUP_BUILDS`] at a time; a request for a queued file starts its build at once)
     /// and starts the updater (on `config`'s follow interval) and the reaction to the
-    /// monitor's directory events.
+    /// monitor's directory events. Returns the registry and those two tasks.
     pub async fn spawn(
         host: Arc<H>,
         topo: Arc<Topology>,
         config: &Config,
         monitor: &MonitorHandle,
         pushes: broadcast::Sender<Push>,
-    ) -> Arc<Self> {
+    ) -> (Arc<Self>, RegistryTasks) {
         // Subscribed before the first listing, so no change is missed.
         let events = monitor.dir_events();
         let registry = Arc::new_cyclic(|me| Self {
@@ -620,12 +630,12 @@ where
                 }
             });
         }
-        tokio::spawn(Self::react(Arc::downgrade(&registry), events));
-        tokio::spawn(Self::follow(
+        let events = tokio::spawn(Self::react(Arc::downgrade(&registry), events));
+        let follow = tokio::spawn(Self::follow(
             Arc::downgrade(&registry),
             config.follow_interval(),
         ));
-        registry
+        (registry, RegistryTasks { follow, events })
     }
 
     /// The service's log files, both kinds, newest first; `current` marks the running game's

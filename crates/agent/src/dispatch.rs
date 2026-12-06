@@ -2,6 +2,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use agent_protocol::{Actor, Frame, Push, Request, Response, decode, encode};
 use futures_util::{Sink, SinkExt as _, Stream, StreamExt as _};
@@ -11,6 +12,11 @@ use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep_until};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 use crate::backoff::Timings;
+use crate::shutdown::Shutdown;
+
+/// Longest wait for the Close handshake: on shutdown for the page's reply, after the
+/// page's Close for the agent's reply to go out.
+pub const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
 /// Answers one request. Each request runs on its own task; tss-page, not the agent,
 /// decides when it has waited long enough.
@@ -46,6 +52,8 @@ impl<T> Drop for AbortOnDrop<T> {
 pub enum ServeEnd {
     /// tss-page closed the connection.
     Closed,
+    /// The agent is shutting down; it sent Close.
+    Shutdown,
     /// Nothing arrived for `silence_limit`.
     Silent,
     Error(String),
@@ -54,18 +62,23 @@ pub enum ServeEnd {
 /// Serves an authenticated connection until it ends. When it returns, every request task of
 /// the connection has finished or been cancelled, so what the caller does next (such as
 /// [`Handler::disconnected`]) can't race a request still running.
+///
+/// On `shutdown` it sends Close and reads on until the page's Close or the end of the
+/// connection, for at most [`CLOSE_WAIT`]. A Close from the page is answered before it
+/// returns.
 pub async fn serve<S, H>(
     ws: S,
     handler: Arc<H>,
     pushes: broadcast::Receiver<Push>,
     timings: &Timings,
+    shutdown: Shutdown,
 ) -> ServeEnd
 where
     S: Stream<Item = Result<Message, WsError>> + Sink<Message, Error = WsError> + Send + 'static,
     H: Handler,
 {
     let mut tasks = JoinSet::new();
-    let end = serve_requests(ws, handler, pushes, timings, &mut tasks).await;
+    let end = serve_requests(ws, handler, pushes, timings, shutdown, &mut tasks).await;
     // Aborts the request tasks still running and waits until they are gone: dropping the set
     // would only abort them, and one being polled on another worker could still act.
     tasks.shutdown().await;
@@ -78,6 +91,7 @@ async fn serve_requests<S, H>(
     handler: Arc<H>,
     mut pushes: broadcast::Receiver<Push>,
     timings: &Timings,
+    mut shutdown: Shutdown,
     tasks: &mut JoinSet<()>,
 ) -> ServeEnd
 where
@@ -86,13 +100,17 @@ where
 {
     let (mut sink, mut stream) = ws.split();
     let (out, mut outgoing) = mpsc::channel::<Message>(64);
+    // Ends with `Ok` once it has sent Close (or answered the page's) and flushed.
     let mut writer = AbortOnDrop(tokio::spawn(async move {
         while let Some(message) = outgoing.recv().await {
-            if let Err(e) = sink.send(message).await {
-                return e.to_string();
+            if matches!(message, Message::Close(_)) {
+                // `close` also flushes the reply tungstenite queued for the page's Close,
+                // which sending a Close message would refuse.
+                return sink.close().await.map_err(|e| e.to_string());
             }
+            sink.send(message).await.map_err(|e| e.to_string())?;
         }
-        String::new()
+        Ok(())
     }));
     let mut ping = interval_at(Instant::now() + timings.ping_every, timings.ping_every);
     ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -101,8 +119,22 @@ where
     loop {
         tokio::select! {
             () = sleep_until(deadline) => return ServeEnd::Silent,
+            () = shutdown.wait() => {
+                let close = async {
+                    let _ = out.send(Message::Close(None)).await;
+                    while let Some(Ok(message)) = stream.next().await {
+                        if let Message::Close(_) = message {
+                            break;
+                        }
+                    }
+                };
+                if tokio::time::timeout(CLOSE_WAIT, close).await.is_err() {
+                    tracing::warn!("tss-page did not answer Close within {} ms", CLOSE_WAIT.as_millis());
+                }
+                return ServeEnd::Shutdown;
+            }
             ended = &mut writer.0 => {
-                let why = ended.unwrap_or_default();
+                let why = ended.ok().and_then(Result::err).unwrap_or_default();
                 return ServeEnd::Error(format!("sending to tss-page failed: {why}"));
             }
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
@@ -121,7 +153,15 @@ where
             message = stream.next() => {
                 deadline = Instant::now() + timings.silence_limit;
                 match message {
-                    None | Some(Ok(Message::Close(_))) => return ServeEnd::Closed,
+                    None => return ServeEnd::Closed,
+                    Some(Ok(Message::Close(_))) => {
+                        let reply = async {
+                            let _ = out.send(Message::Close(None)).await;
+                            let _ = (&mut writer.0).await;
+                        };
+                        let _ = tokio::time::timeout(CLOSE_WAIT, reply).await;
+                        return ServeEnd::Closed;
+                    }
                     Some(Err(e)) => return ServeEnd::Error(e.to_string()),
                     Some(Ok(Message::Text(text))) => match decode(text.as_str()) {
                         Ok(Frame::Request { id, actor, body }) => {
@@ -262,7 +302,15 @@ mod tests {
             drop(feed);
         });
         let (_pushes, rx) = broadcast::channel(4);
-        let end = serve(Loopback(incoming), Arc::clone(&handler), rx, &TIMINGS).await;
+        let (_trigger, shutdown) = Shutdown::new();
+        let end = serve(
+            Loopback(incoming),
+            Arc::clone(&handler),
+            rx,
+            &TIMINGS,
+            shutdown,
+        )
+        .await;
         assert_eq!(end, ServeEnd::Closed);
         // Before anything else runs: what `disconnected` does next can't race a request.
         assert!(
@@ -283,12 +331,41 @@ mod tests {
             }
         });
         let (_pushes, rx) = broadcast::channel(4);
+        let (_trigger, shutdown) = Shutdown::new();
         let end = tokio::time::timeout(
             Duration::from_secs(2),
-            serve(BrokenWrites(incoming), Arc::new(Unsupported), rx, &TIMINGS),
+            serve(
+                BrokenWrites(incoming),
+                Arc::new(Unsupported),
+                rx,
+                &TIMINGS,
+                shutdown,
+            ),
         )
         .await
         .expect("serve kept going with a dead writer");
         assert!(matches!(end, ServeEnd::Error(_)), "{end:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_gives_up_on_a_silent_peer_after_close_wait() {
+        // The page never answers: `feed` stays open and sends nothing.
+        let (_feed, incoming) = mpsc::unbounded_channel();
+        let (_pushes, rx) = broadcast::channel(4);
+        let (trigger, shutdown) = Shutdown::new();
+        trigger.trigger();
+        let start = Instant::now();
+        let end = serve(
+            Loopback(incoming),
+            Arc::new(Unsupported),
+            rx,
+            &TIMINGS,
+            shutdown,
+        )
+        .await;
+        assert_eq!(end, ServeEnd::Shutdown);
+        let took = start.elapsed();
+        assert!(took >= CLOSE_WAIT, "{took:?}");
+        assert!(took < CLOSE_WAIT + Duration::from_millis(100), "{took:?}");
     }
 }

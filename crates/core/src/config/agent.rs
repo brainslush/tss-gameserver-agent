@@ -22,6 +22,15 @@ pub(super) struct RawAgent {
     pub patterns: RawPatterns,
     #[serde(default)]
     pub logs: RawLogs,
+    #[serde(default)]
+    pub log: RawLog,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RawLog {
+    /// `error`, `warn`, `info` or `debug`.
+    pub level: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]

@@ -1,15 +1,25 @@
 //! Reading a security descriptor in SDDL form: who besides the expected accounts may read
-//! a file, or give themselves the right to.
+//! or change a file, or give themselves the right to.
 
 /// What is reported when a security descriptor has no DACL at all (everyone has access).
 const NO_DACL: &str = "Everyone (no DACL)";
 
-/// Allow-ACE types; every other type (deny, audit, label, …) cannot grant read access.
-const ALLOW_TYPES: &[&str] = &["A", "OA", "XA", "ZA"];
+/// ACE types that cannot grant access: deny, audit, alarm, label, resource attribute,
+/// scoped policy, trust label and access filter ACEs. Every other type, an unknown one
+/// included, is taken as an allow ACE.
+const NON_GRANTING_TYPES: &[&str] = &[
+    "D", "OD", "XD", "AU", "AL", "OU", "OL", "XU", "ML", "RA", "SP", "TL", "FL",
+];
 
 /// Rights that read the file's data (`FILE_READ_DATA`, `GENERIC_READ`, `GENERIC_ALL`) or
 /// let the holder grant themselves that (`WRITE_DAC`, `WRITE_OWNER`).
 const READ_BITS: u32 = 0x1 | 0x8000_0000 | 0x1000_0000 | 0x4_0000 | 0x8_0000;
+
+/// Rights that change the file or its descriptor: write data, append, write EA, delete
+/// child, write attributes, `DELETE`, `WRITE_DAC`, `WRITE_OWNER`, `GENERIC_WRITE` and
+/// `GENERIC_ALL`.
+const WRITE_BITS: u32 =
+    0x2 | 0x4 | 0x10 | 0x40 | 0x100 | 0x1_0000 | 0x4_0000 | 0x8_0000 | 0x4000_0000 | 0x1000_0000;
 
 /// The trustees (SID strings or SDDL aliases, as written) outside `allowed` that can read
 /// the file or give themselves read access: those of allow ACEs with read, `WRITE_DAC` or
@@ -17,7 +27,11 @@ const READ_BITS: u32 = 0x1 | 0x8000_0000 | 0x1000_0000 | 0x4_0000 | 0x8_0000;
 /// change the DACL. Each is listed once, in order.
 ///
 /// Anything that can't be understood counts as readable: an ACE that doesn't parse is
-/// reported by its text, and an unknown rights code is treated as read access.
+/// reported by its text, an ACE of an unknown type counts as an allow ACE, and an unknown
+/// rights code is treated as read access.
+///
+/// Inherit-only ACEs (flags with `IO`) are skipped: they grant nothing on the object itself,
+/// only on children created below it.
 #[must_use]
 pub fn readers_outside(dacl_sddl: &str, allowed: &[&str]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -26,6 +40,31 @@ pub fn readers_outside(dacl_sddl: &str, allowed: &[&str]) -> Vec<String> {
     {
         out.push(format!("owner {owner}"));
     }
+    holders_outside(dacl_sddl, allowed, READ_BITS, out)
+}
+
+/// The trustees (as written) outside `allowed` that can change the file or its descriptor:
+/// those of allow ACEs with write, append, write EA or attributes, delete, delete child,
+/// `WRITE_DAC`, `WRITE_OWNER`, `GENERIC_WRITE` or `GENERIC_ALL` rights. Each is listed
+/// once, in order. The owner is not reported. Inherit-only ACEs (flags with `IO`) are
+/// skipped, as they grant nothing on the object itself.
+///
+/// As in [`readers_outside`], anything that can't be understood counts as a writer, and a
+/// missing or null DACL is reported.
+#[must_use]
+pub fn writers_outside(dacl_sddl: &str, allowed: &[&str]) -> Vec<String> {
+    holders_outside(dacl_sddl, allowed, WRITE_BITS, Vec::new())
+}
+
+/// Appends to `out` the trustees outside `allowed` that hold any of `bits` through an ACE
+/// not of a [`NON_GRANTING_TYPES`] type and not inherit-only (`IO`); `[NO_DACL]` instead
+/// when there is no DACL.
+fn holders_outside(
+    dacl_sddl: &str,
+    allowed: &[&str],
+    bits: u32,
+    mut out: Vec<String>,
+) -> Vec<String> {
     let Some(start) = dacl_sddl.find("D:") else {
         return vec![NO_DACL.to_owned()];
     };
@@ -35,17 +74,19 @@ pub fn readers_outside(dacl_sddl: &str, allowed: &[&str]) -> Vec<String> {
         return vec![NO_DACL.to_owned()];
     }
     for ace in aces(&dacl[flags_end..]) {
-        let reader = match ace.split(';').collect::<Vec<_>>().as_slice() {
-            [kind, _flags, rights, _object, _inherit, sid, ..] => {
-                (ALLOW_TYPES.contains(kind) && grants_read(rights)).then(|| (*sid).to_owned())
-            }
+        let holder = match ace.split(';').collect::<Vec<_>>().as_slice() {
+            [kind, flags, rights, _object, _inherit, sid, ..] => (!NON_GRANTING_TYPES
+                .contains(kind)
+                && !flag_set(flags).contains("IO")
+                && grants(rights, bits))
+            .then(|| (*sid).to_owned()),
             _ => Some(format!("unparsed ACE ({ace})")),
         };
-        if let Some(reader) = reader
-            && !allowed.contains(&reader.as_str())
-            && !out.contains(&reader)
+        if let Some(holder) = holder
+            && !allowed.contains(&holder.as_str())
+            && !out.contains(&holder)
         {
-            out.push(reader);
+            out.push(holder);
         }
     }
     out
@@ -89,19 +130,20 @@ fn aces(s: &str) -> Vec<&str> {
     out
 }
 
-fn grants_read(rights: &str) -> bool {
+/// Whether `rights` (hex or two-letter codes) hold any of `bits`; `true` when not understood.
+fn grants(rights: &str, bits: u32) -> bool {
     if let Some(hex) = rights
         .strip_prefix("0x")
         .or_else(|| rights.strip_prefix("0X"))
     {
-        return u32::from_str_radix(hex, 16).map_or(true, |mask| mask & READ_BITS != 0);
+        return u32::from_str_radix(hex, 16).map_or(true, |mask| mask & bits != 0);
     }
     if !rights.is_ascii() || !rights.len().is_multiple_of(2) {
         return true;
     }
     (0..rights.len())
         .step_by(2)
-        .any(|i| code_mask(&rights[i..i + 2]).is_none_or(|mask| mask & READ_BITS != 0))
+        .any(|i| code_mask(&rights[i..i + 2]).is_none_or(|mask| mask & bits != 0))
 }
 
 fn code_mask(code: &str) -> Option<u32> {
@@ -530,10 +572,102 @@ mod tests {
         assert_eq!(readers_outside(&sddl, ALLOWED), Vec::<String>::new());
     }
 
+    #[test]
+    fn unknown_allow_type_counts_as_reader() {
+        // A callback ACE with a condition, and a type this code doesn't know.
+        assert_eq!(
+            readers_outside(
+                &with("(XA;;FR;;;BU;(WIN://SYSAPPID Contains \"x\"))"),
+                ALLOWED
+            ),
+            ["BU"]
+        );
+        assert_eq!(readers_outside(&with("(QQ;;FR;;;WD)"), ALLOWED), ["WD"]);
+        // Known non-allow types still grant nothing.
+        assert_eq!(
+            readers_outside(&with("(AU;SA;FA;;;BU)(ML;;NW;;;HI)(XD;;FA;;;WD)"), ALLOWED),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn writers_outside_finds_users_write() {
+        assert_eq!(
+            writers_outside("D:P(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;BU)", &["SY"]),
+            ["BU"]
+        );
+    }
+
+    #[test]
+    fn writers_outside_ignores_read_execute() {
+        assert_eq!(
+            writers_outside("D:P(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)", &["SY"]),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn writers_outside_reads_codes() {
+        for rights in [
+            "FA", "FW", "GA", "GW", "WD", "WO", "SD", "DC", "0x2", "0x10000",
+        ] {
+            assert_eq!(
+                writers_outside(&format!("D:(A;;{rights};;;BU)"), &[]),
+                ["BU"],
+                "{rights}"
+            );
+        }
+        for rights in ["FR", "FX", "GR", "GX", "RC", "0x120089"] {
+            assert_eq!(
+                writers_outside(&format!("D:(A;;{rights};;;BU)"), &[]),
+                Vec::<String>::new(),
+                "{rights}"
+            );
+        }
+    }
+
+    #[test]
+    fn writers_outside_skips_deny_and_reports_unknown() {
+        assert_eq!(
+            writers_outside("D:(D;;FA;;;BU)(A;;ZZ;;;WD)(QQ;;FW;;;AU)", &[]),
+            ["WD", "AU"]
+        );
+        assert_eq!(writers_outside("D:NO_ACCESS_CONTROL", &[]).len(), 1);
+    }
+
+    /// A Program Files subdirectory's DACL from a fresh Windows install: everything inherited,
+    /// the `IO` (inherit-only) ACEs granting nothing on the folder itself.
+    const PROGRAM_FILES_SUBDIR: &str = "D:(A;OICIIOID;GA;;;CO)(A;OICIID;FA;;;SY)(A;OICIIOID;GA;;;SY)(A;OICIID;FA;;;BA)(A;OICIIOID;GA;;;BA)(A;OICIID;0x1200a9;;;BU)(A;OICIIOID;GXGR;;;BU)(A;CIID;FA;;;S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464)(A;CIIOID;GA;;;S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464)(A;OICIID;0x1200a9;;;AC)(A;OICIIOID;GXGR;;;AC)";
+    const PROGRAM_FILES_WRITERS: &[&str] = &[
+        "BA",
+        "SY",
+        "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+    ];
+
+    #[test]
+    fn writers_outside_skips_inherit_only_aces() {
+        assert_eq!(
+            writers_outside(PROGRAM_FILES_SUBDIR, PROGRAM_FILES_WRITERS),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn writers_outside_reports_an_added_users_write() {
+        assert_eq!(
+            writers_outside(
+                &format!("{PROGRAM_FILES_SUBDIR}(A;OICI;0x1301bf;;;BU)"),
+                PROGRAM_FILES_WRITERS
+            ),
+            ["BU"]
+        );
+    }
+
     proptest! {
         #[test]
         fn never_panics(s in ".{0,200}") {
             let _ = readers_outside(&s, ALLOWED);
+            let _ = writers_outside(&s, ALLOWED);
         }
     }
 }

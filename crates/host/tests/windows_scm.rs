@@ -10,11 +10,13 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use agent_host::{
-    EventSink, HostBackend, HostError, HostEvent, ScmState, ServiceStatus, StartMode, WindowsHost,
+    EventSink, HostBackend, HostError, HostEvent, RECOVERY, RECOVERY_RESET, ScmState, ServiceSetup,
+    ServiceSpec, ServiceStatus, StartMode, WindowsHost, WindowsSetup,
 };
 use agent_protocol::ServiceId;
 use windows_service::service::{
-    ServiceAccess, ServiceErrorControl, ServiceInfo, ServiceStartType, ServiceState, ServiceType,
+    ServiceAccess, ServiceAction, ServiceActionType, ServiceErrorControl,
+    ServiceFailureResetPeriod, ServiceInfo, ServiceStartType, ServiceState, ServiceType,
 };
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
@@ -91,25 +93,38 @@ impl Installed {
 
 impl Drop for Installed {
     fn drop(&mut self) {
-        let Ok(manager) =
-            ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
-        else {
-            return;
-        };
-        let access = ServiceAccess::STOP | ServiceAccess::QUERY_STATUS | ServiceAccess::DELETE;
-        let Ok(service) = manager.open_service(&self.name, access) else {
-            return;
-        };
-        let _ = service.stop();
-        let t0 = Instant::now();
-        while t0.elapsed() < Duration::from_secs(5)
-            && service
-                .query_status()
-                .is_ok_and(|s| s.current_state != ServiceState::Stopped)
-        {
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        let _ = service.delete();
+        remove(&self.name);
+    }
+}
+
+/// Stops and deletes `name` if it exists; ignores every error.
+fn remove(name: &str) {
+    let Ok(manager) = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+    else {
+        return;
+    };
+    let access = ServiceAccess::STOP | ServiceAccess::QUERY_STATUS | ServiceAccess::DELETE;
+    let Ok(service) = manager.open_service(name, access) else {
+        return;
+    };
+    let _ = service.stop();
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(5)
+        && service
+            .query_status()
+            .is_ok_and(|s| s.current_state != ServiceState::Stopped)
+    {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = service.delete();
+}
+
+/// Removes the service on drop, also when the test fails.
+struct Removed(&'static str);
+
+impl Drop for Removed {
+    fn drop(&mut self) {
+        remove(self.0);
     }
 }
 
@@ -174,4 +189,125 @@ fn install_query_start_stop() {
 
     installed.set_disabled();
     assert_eq!(host.start(&id), Err(HostError::Disabled));
+}
+
+/// Polls `query` until `done` holds for its result; panics after `limit`.
+fn wait_until(
+    setup: WindowsSetup,
+    name: &str,
+    limit: Duration,
+    done: impl Fn(&Option<agent_host::Installed>) -> bool,
+) -> Option<agent_host::Installed> {
+    let t0 = Instant::now();
+    loop {
+        let installed = setup.query(name).unwrap();
+        if done(&installed) {
+            return installed;
+        }
+        assert!(t0.elapsed() < limit, "still {installed:?} after {limit:?}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+#[ignore = "needs admin; CI runs it"]
+fn setup_create_update_query_delete() {
+    const NAME: &str = "tss-setup-test";
+    // A run that crashed before its guard dropped may have left it behind.
+    remove(NAME);
+    let _removed = Removed(NAME);
+    let setup = WindowsSetup::new();
+    // Deleting only marks it; `create` fails with 1072 until the entry is gone.
+    wait_until(setup, NAME, Duration::from_secs(10), Option::is_none);
+    let exe = test_service_exe();
+    let spec = ServiceSpec {
+        binary: exe.clone(),
+        args: vec![OsString::from("--before")],
+        display_name: "TSS setup test".into(),
+        description: "agent-host's ServiceSetup test".into(),
+    };
+    assert_eq!(setup.query(NAME).unwrap(), None);
+
+    setup.create(NAME, &spec).unwrap();
+    // Its exit code before the first start is the SCM's "never started"; not checked here.
+    let installed = setup.query(NAME).unwrap().unwrap();
+    assert_eq!(installed.state, ScmState::Stopped);
+    assert_eq!(installed.binary, exe);
+    assert!(installed.exit_code.is_some());
+
+    let manager =
+        ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).unwrap();
+    let read = || {
+        manager
+            .open_service(NAME, ServiceAccess::QUERY_CONFIG)
+            .unwrap()
+    };
+    let config = read().query_config().unwrap();
+    let account = config.account_name.unwrap();
+    assert!(
+        account
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&format!(r"NT SERVICE\{NAME}")),
+        "{account:?}"
+    );
+    assert_eq!(config.start_type, ServiceStartType::AutoStart);
+    assert!(config.service_type.contains(ServiceType::OWN_PROCESS));
+    assert!(setup.delayed_auto_start(NAME).unwrap());
+    let actions = read().get_failure_actions().unwrap();
+    assert_eq!(
+        actions.reset_period,
+        ServiceFailureResetPeriod::After(RECOVERY_RESET)
+    );
+    assert_eq!(
+        actions.actions,
+        Some(
+            RECOVERY
+                .iter()
+                .map(|&delay| ServiceAction {
+                    action_type: ServiceActionType::Restart,
+                    delay,
+                })
+                .collect()
+        )
+    );
+    assert!(read().get_failure_actions_on_non_crash_failures().unwrap());
+
+    setup
+        .update(
+            NAME,
+            &ServiceSpec {
+                args: vec![OsString::from("--after")],
+                ..spec
+            },
+        )
+        .unwrap();
+    let line = read()
+        .query_config()
+        .unwrap()
+        .executable_path
+        .to_string_lossy()
+        .into_owned();
+    // The program, quoted or not, then the arguments.
+    let args = match line.strip_prefix('"') {
+        Some(rest) => rest.split_once('"').map_or("", |(_, args)| args),
+        None => line.split_once(' ').map_or("", |(_, args)| args),
+    };
+    assert_eq!(agent_core::cmdline::split(args), ["--after"], "{line}");
+    assert!(setup.delayed_auto_start(NAME).unwrap());
+
+    setup.start(NAME).unwrap();
+    wait_until(setup, NAME, Duration::from_secs(30), |s| {
+        s.as_ref().is_some_and(|s| s.state == ScmState::Running)
+    });
+    setup.stop(NAME, Duration::from_secs(60)).unwrap();
+    assert_eq!(setup.query(NAME).unwrap().unwrap().state, ScmState::Stopped);
+
+    drop(manager);
+    setup.delete(NAME).unwrap();
+    // The entry goes once the last handle closes; give the service manager a moment.
+    wait_until(setup, NAME, Duration::from_secs(10), Option::is_none);
+
+    // `uninstall` can run again: a missing service counts as stopped and deleted.
+    setup.stop(NAME, Duration::from_secs(1)).unwrap();
+    setup.delete(NAME).unwrap();
 }
