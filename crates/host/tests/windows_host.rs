@@ -199,6 +199,59 @@ fn missing_dirs_are_skipped() {
     assert!(WindowsHost::new().watch(&[], &[missing], sink).is_ok());
 }
 
+/// Retries `watch` and creates a new file in `dir` until its `FileCreated` arrives, for up to
+/// ten seconds: the retry only wakes the watch thread, which reopens the directory meanwhile.
+fn created_after_retry(
+    watch: &agent_host::Watch,
+    rx: &std::sync::mpsc::Receiver<HostEvent>,
+    dir: &std::path::Path,
+) {
+    let watched = win(dir);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for n in 0.. {
+        assert!(Instant::now() < deadline, "no FileCreated within 10 s");
+        watch.retry();
+        std::thread::sleep(Duration::from_millis(100));
+        let name = format!("after-{n}.rpt");
+        fs::write(dir.join(&name), b"x").unwrap();
+        let until = Instant::now() + Duration::from_millis(500);
+        while let Ok(event) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            if let HostEvent::FileCreated { dir: d, .. } = &event
+                && *d == watched
+            {
+                return;
+            }
+        }
+    }
+}
+
+#[test]
+fn dir_watch_comes_back_after_the_dir_is_recreated() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("profiles");
+    fs::create_dir(&dir).unwrap();
+    let (sink, rx) = channel_sink();
+    let watch = WindowsHost::new().watch(&[], &[win(&dir)], sink).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+    // Losing the directory asks for a re-read.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while next_event(&rx) != HostEvent::Resync {
+        assert!(Instant::now() < deadline, "no Resync after the delete");
+    }
+    fs::create_dir(&dir).unwrap();
+    created_after_retry(&watch, &rx, &dir);
+}
+
+#[test]
+fn dir_missing_at_start_is_watched_once_created() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("profiles");
+    let (sink, rx) = channel_sink();
+    let watch = WindowsHost::new().watch(&[], &[win(&dir)], sink).unwrap();
+    fs::create_dir(&dir).unwrap();
+    created_after_retry(&watch, &rx, &dir);
+}
+
 #[test]
 fn utc_offset_is_whole_quarter_hours() {
     let offset = WindowsHost::new()

@@ -103,6 +103,7 @@ pub type EventSink = Arc<dyn Fn(HostEvent) + Send + Sync>;
 /// A running subscription; dropping it stops the events.
 pub struct Watch {
     stop: Option<Box<dyn FnOnce() + Send>>,
+    retry: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl Watch {
@@ -110,13 +111,37 @@ impl Watch {
     pub fn new(stop: impl FnOnce() + Send + 'static) -> Self {
         Self {
             stop: Some(Box::new(stop)),
+            retry: None,
+        }
+    }
+
+    /// A watch that runs `stop` when dropped and `retry` on [`Self::retry`].
+    pub fn with_retry(
+        stop: impl FnOnce() + Send + 'static,
+        retry: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            stop: Some(Box::new(stop)),
+            retry: Some(Box::new(retry)),
         }
     }
 
     /// A watch with nothing to stop.
     #[must_use]
     pub fn none() -> Self {
-        Self { stop: None }
+        Self {
+            stop: None,
+            retry: None,
+        }
+    }
+
+    /// Asks the watch to re-open what it lost (a directory that vanished or never opened).
+    /// Returns at once; a re-opened directory is followed by [`HostEvent::Resync`]. Does
+    /// nothing for a watch that can't lose anything.
+    pub fn retry(&self) {
+        if let Some(retry) = &self.retry {
+            retry();
+        }
     }
 }
 
@@ -235,8 +260,9 @@ pub trait HostBackend: Send + Sync {
     fn a2s_info(&self, addr: SocketAddr) -> Result<Option<A2sInfo>, HostError>;
 
     /// Delivers events for `services` (state or process changes) and for files created or
-    /// removed in `dirs` until the returned [`Watch`] is dropped. Directories that don't exist
-    /// are skipped. (Windows: `NotifyServiceStatusChangeW` and `ReadDirectoryChangesW` on one
+    /// removed in `dirs` until the returned [`Watch`] is dropped. A directory that doesn't
+    /// exist, or vanishes, is watched again once it exists at the next [`Watch::retry`] or
+    /// event, and a [`HostEvent::Resync`] follows. (Windows: `NotifyServiceStatusChangeW` and `ReadDirectoryChangesW` on one
     /// thread.)
     ///
     /// # Errors

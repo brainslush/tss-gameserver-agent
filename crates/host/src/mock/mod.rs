@@ -49,6 +49,8 @@ struct State {
     files: Files,
     watchers: Vec<Watcher>,
     next_watcher: u64,
+    /// How often a watch was asked to re-open what it lost.
+    watch_retries: usize,
     /// Changes not yet delivered to the watchers.
     changes: Vec<Change>,
     /// The host's UTC offset in seconds at a time (RPT names and stamps are local time).
@@ -257,6 +259,7 @@ impl MockHost {
                 files,
                 watchers: Vec::new(),
                 next_watcher: 0,
+                watch_retries: 0,
                 changes: Vec::new(),
                 zone,
                 failing_reads: BTreeMap::new(),
@@ -335,6 +338,12 @@ impl MockHost {
         if let Ok(s) = self.lock().service(service) {
             s.start_behavior = behavior;
         }
+    }
+
+    /// How often [`Watch::retry`] was called on this host's watches.
+    #[must_use]
+    pub fn watch_retries(&self) -> usize {
+        self.lock().watch_retries
     }
 
     /// The state, synced to the clock.
@@ -488,12 +497,22 @@ impl HostBackend for MockHost {
             sink,
         });
         let inner: Weak<Inner> = Arc::downgrade(&self.0);
-        Ok(Watch::new(move || {
-            if let Some(inner) = inner.upgrade() {
-                let mut state = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
-                state.watchers.retain(|w| w.id != id);
-            }
-        }))
+        let retried = Weak::clone(&inner);
+        // The mock loses no directory; a retry is only counted.
+        Ok(Watch::with_retry(
+            move || {
+                if let Some(inner) = inner.upgrade() {
+                    let mut state = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    state.watchers.retain(|w| w.id != id);
+                }
+            },
+            move || {
+                if let Some(inner) = retried.upgrade() {
+                    let mut state = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    state.watch_retries += 1;
+                }
+            },
+        ))
     }
 
     fn utc_offset(&self, at: SystemTime) -> Result<i32, HostError> {
