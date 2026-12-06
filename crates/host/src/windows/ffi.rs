@@ -11,22 +11,23 @@ use std::path::Path;
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, ERROR_SUCCESS, FILETIME,
-    GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree, NO_ERROR, SYSTEMTIME,
+    ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA,
+    ERROR_SUCCESS, FILETIME, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree, NO_ERROR, SYSTEMTIME,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{GetExtendedUdpTable, UDP_TABLE_OWNER_PID};
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSecurityDescriptorToStringSecurityDescriptorW,
+    ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
     ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1,
     SE_FILE_OBJECT, SetNamedSecurityInfoW,
 };
 use windows_sys::Win32::Security::{
     ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
-    GetTokenInformation, OBJECT_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
-    SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
-    UNPROTECTED_DACL_SECURITY_INFORMATION,
+    GetSecurityDescriptorOwner, GetTokenInformation, OBJECT_SECURITY_INFORMATION,
+    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
+    TokenElevation, TokenUser, UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
@@ -48,7 +49,8 @@ use windows_sys::Win32::System::Services::{
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetProcessTimes, INFINITE, OpenProcess, OpenProcessToken,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueueUserAPC, SleepEx,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueueUserAPC, SleepEx,
+    WaitForSingleObject,
 };
 use windows_sys::Win32::System::Time::{
     DYNAMIC_TIME_ZONE_INFORMATION, FileTimeToSystemTime, GetDynamicTimeZoneInformation,
@@ -257,6 +259,11 @@ pub(crate) fn service_dacl(service: &windows_service::service::Service) -> io::R
             return Err(e);
         }
     }
+    if needed == 0 {
+        return Err(io::Error::other(
+            "the service manager reported an empty security descriptor",
+        ));
+    }
     // A `u64` buffer keeps the descriptor aligned.
     let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
     // SAFETY: `buf` holds at least `needed` bytes; the handle is valid for the call.
@@ -319,8 +326,8 @@ pub(crate) fn create_dir(path: &Path, sddl: Option<&str>) -> io::Result<()> {
     }
 }
 
-/// Whether this process's token is elevated.
-pub(crate) fn is_elevated() -> io::Result<bool> {
+/// This process's token, opened for `TOKEN_QUERY`.
+fn process_token() -> io::Result<OwnedHandle> {
     let mut token = ptr::null_mut();
     // SAFETY: the pseudo handle needs no closing; `token` receives a handle we then own.
     let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) };
@@ -328,7 +335,96 @@ pub(crate) fn is_elevated() -> io::Result<bool> {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: `token` is a valid handle we own and nothing else closes.
-    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    Ok(unsafe { OwnedHandle::from_raw_handle(token) })
+}
+
+/// The user SID of this process's token, as SDDL names an owner: an alias where one
+/// exists (`LA` for the built-in Administrator), `S-1-…` otherwise. So it compares with the
+/// owner in [`security_sddl`].
+pub(crate) fn token_user() -> io::Result<String> {
+    let token = process_token()?;
+    let mut needed: u32 = 0;
+    // SAFETY: a size query: no buffer, `needed` receives the size.
+    unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenUser,
+            ptr::null_mut(),
+            0,
+            &raw mut needed,
+        )
+    };
+    if needed == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // `u64`s, so the buffer is aligned for `TOKEN_USER`.
+    let mut buffer = vec![0u64; (needed as usize).div_ceil(size_of::<u64>())];
+    // SAFETY: `buffer` is writable for at least `needed` bytes; the token is valid.
+    let ok = unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            needed,
+            &raw mut needed,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the API wrote a `TOKEN_USER` at the start of the aligned buffer; its SID
+    // points into the buffer, which lives until the end of this function.
+    let sid: PSID = unsafe { (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    let mut text: *mut u16 = ptr::null_mut();
+    // SAFETY: `sid` is valid; `text` receives a `LocalAlloc`ed NUL-terminated string.
+    if unsafe { ConvertSidToStringSidW(sid, &raw mut text) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let _text = LocalGuard(text.cast());
+    // SAFETY: the API wrote a NUL-terminated string at `text`.
+    let sid = unsafe { from_wide_ptr(text) };
+    // Through a descriptor, so the SID is spelled as SDDL spells an owner.
+    let descriptor = descriptor(&format!("O:{sid}"))?;
+    let sddl = descriptor_sddl(descriptor.0, OWNER_SECURITY_INFORMATION)?;
+    Ok(sddl.strip_prefix("O:").unwrap_or(&sddl).to_owned())
+}
+
+/// Makes `owner` (an SDDL SID or alias, such as `BA`) the owner of `path`.
+pub(crate) fn set_path_owner(path: &Path, owner: &str) -> io::Result<()> {
+    let descriptor = descriptor(&format!("O:{owner}"))?;
+    let mut sid: PSID = ptr::null_mut();
+    let mut defaulted = 0;
+    // SAFETY: the descriptor is valid; `sid` points into it and is used while it lives.
+    let ok = unsafe { GetSecurityDescriptorOwner(descriptor.0, &raw mut sid, &raw mut defaulted) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if sid.is_null() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "no owner"));
+    }
+    let path = wide(path.as_os_str());
+    // SAFETY: `path` is NUL-terminated; `sid` lives inside `descriptor`, alive for the call.
+    let rc = unsafe {
+        SetNamedSecurityInfoW(
+            path.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            sid,
+            ptr::null_mut(),
+            ptr::null(),
+            ptr::null(),
+        )
+    };
+    if rc == ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(win32_error(rc))
+    }
+}
+
+/// Whether this process's token is elevated.
+pub(crate) fn is_elevated() -> io::Result<bool> {
+    let token = process_token()?;
     let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
     let mut len: u32 = 0;
     // SAFETY: `elevation` is writable for the size passed; the token is valid.
@@ -568,6 +664,51 @@ pub(crate) fn process_start_ticks(pid: u32) -> io::Result<u64> {
         return Err(io::Error::last_os_error());
     }
     Ok((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
+/// A handle to a process, opened with `SYNCHRONIZE` only, to wait for its exit. Holding it
+/// keeps the process object, so its PID can't be reused for another process meanwhile.
+pub struct ProcessExit(OwnedHandle);
+
+impl ProcessExit {
+    /// Opens process `pid`; `None` when there is nothing to wait for: PID 0 (no process) or
+    /// a process that is already gone.
+    ///
+    /// # Errors
+    /// When the process exists but can't be opened (access denied, say).
+    pub fn open(pid: u32) -> io::Result<Option<Self>> {
+        if pid == 0 {
+            return Ok(None);
+        }
+        // SAFETY: no pointers; the returned handle is checked below.
+        let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        if raw.is_null() {
+            let e = io::Error::last_os_error();
+            // No process with that PID (any more).
+            if e.raw_os_error() == i32::try_from(ERROR_INVALID_PARAMETER).ok() {
+                return Ok(None);
+            }
+            return Err(e);
+        }
+        // SAFETY: `raw` is a valid process handle we own and nothing else closes.
+        Ok(Some(Self(unsafe { OwnedHandle::from_raw_handle(raw) })))
+    }
+
+    /// Waits up to `timeout` for the process to exit: `true` once it has, `false` if it is
+    /// still running when `timeout` is up.
+    ///
+    /// # Errors
+    /// When the wait itself fails.
+    pub fn wait(&self, timeout: std::time::Duration) -> io::Result<bool> {
+        // Below `INFINITE`, so a long timeout stays bounded.
+        let ms = u32::try_from(timeout.as_millis()).map_or(INFINITE - 1, |ms| ms.min(INFINITE - 1));
+        // SAFETY: the handle is valid for `self`'s lifetime.
+        match unsafe { WaitForSingleObject(self.0.as_raw_handle(), ms) } {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
 }
 
 /// The raw `dwLocalPort` of every bound UDP endpoint, IPv4 and IPv6.

@@ -60,4 +60,19 @@ pub trait Security {
     /// # Errors
     /// When the process token can't be read.
     fn is_elevated(&self) -> io::Result<bool>;
+
+    /// The user SID of this process's token, spelled as [`path_security`] spells an owner
+    /// (an alias such as `LA` where SDDL has one, `S-1-…` otherwise), so the two compare.
+    ///
+    /// # Errors
+    /// When the process token can't be read.
+    ///
+    /// [`path_security`]: Self::path_security
+    fn token_user(&self) -> io::Result<String>;
+
+    /// Makes `owner` (an SDDL SID or alias, such as `BA`) the owner of `path`.
+    ///
+    /// # Errors
+    /// When `owner` isn't valid, the path is missing, or the token may not set that owner.
+    fn set_path_owner(&self, path: &Path, owner: &str) -> io::Result<()>;
 }

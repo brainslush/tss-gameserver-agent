@@ -19,6 +19,7 @@ pub fn log_bytes() -> impl Strategy<Value = Vec<u8>> {
         Just("File C:\\x.sqf..., line 3".to_owned()),
         Just(">".to_owned()),
         Just("-password=x".to_owned()),
+        Just("password =".to_owned()),
         "[a-z ]{0,8}",
     ];
     proptest::collection::vec(piece, 0..60).prop_map(|p| p.concat().into_bytes())

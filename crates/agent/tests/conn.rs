@@ -1,10 +1,11 @@
 //! The agent against a stand-in tss-page over real TLS and `WebSocket`s.
 
+mod harness;
 mod support;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agent::backoff::Timings;
 use agent::dispatch::{CLOSE_WAIT, Handler, Unsupported};
@@ -12,7 +13,9 @@ use agent::key::AgentKey;
 use agent_protocol::{
     Actor, Frame, ProtocolVersion, Push, RefuseReason, Request, RequestId, Response,
 };
-use support::{ServerConn, TIMINGS, TestServer, eventually, start_agent, start_agent_with};
+use support::{
+    ServerConn, TIMINGS, TestServer, eventually, start_agent, start_agent_on, start_agent_with,
+};
 use tokio::sync::mpsc;
 use url::Url;
 
@@ -253,8 +256,11 @@ async fn silent_server_is_dropped() {
 #[tokio::test]
 async fn no_hello_answer_times_out() {
     let server = TestServer::start(|conn, _| conn.drain()).await;
+    let started = Instant::now();
     let _agent = start_agent(server.url(), AgentKey::generate().unwrap(), Unsupported);
     assert!(eventually(LIMIT, || server.connections().len() >= 2).await);
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
     // The 300 ms timeout covers connect and TLS too, and the server records a connection only
     // after TLS (slow under SChannel), so the gap is under 300 ms. Without the wait the agent
     // would reconnect after the 20 ms backoff.
@@ -448,4 +454,126 @@ async fn peer_close_is_answered() {
         answered,
         "the agent dropped the socket without answering Close"
     );
+}
+
+/// Pushes enough to overflow any receiver that isn't polled meanwhile. The test runtime has
+/// one thread, so the agent's serve loop can't drain while this runs.
+fn flood(pushes: &tokio::sync::broadcast::Sender<Push>, count: usize) {
+    for _ in 0..count {
+        let _ = pushes.send(Push::Drift {
+            warnings: Vec::new(),
+        });
+    }
+}
+
+#[tokio::test]
+async fn lagged_pushes_close_the_connection() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let key = AgentKey::generate().unwrap();
+        let vk = key.verifying_key();
+        let (serving_tx, mut serving) = mpsc::unbounded_channel();
+        let (closed_tx, mut closed) = mpsc::unbounded_channel();
+        let server = TestServer::start(move |mut conn, index| {
+            let serving_tx = serving_tx.clone();
+            let closed_tx = closed_tx.clone();
+            async move {
+                assert!(conn.authenticate(&vk, V1).await);
+                if index == 0 {
+                    assert!(conn.await_ping().await);
+                    let _ = serving_tx.send(());
+                    let _ = closed_tx.send(conn.expect_close().await);
+                } else {
+                    conn.drain().await;
+                }
+            }
+        })
+        .await;
+        let agent = start_agent(server.url(), key, Unsupported);
+        serving.recv().await.unwrap();
+        flood(&agent.pushes, 300);
+        assert!(closed.recv().await.unwrap(), "the page never got a Close");
+        assert!(eventually(LIMIT, || server.connections().len() >= 2).await);
+    })
+    .await
+    .expect("lag test timed out");
+}
+
+#[tokio::test]
+async fn lag_close_keeps_running_operations() {
+    use agent_protocol::{Action, HcState, RunState};
+    use harness::{controlled, id};
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let c = controlled().await;
+        let key = AgentKey::generate().unwrap();
+        let vk = key.verifying_key();
+        let (serving_tx, mut serving) = mpsc::unbounded_channel();
+        let (snap_tx, mut snap) = mpsc::unbounded_channel();
+        let go = Arc::new(tokio::sync::Notify::new());
+        let go_in = Arc::clone(&go);
+        let server = TestServer::start(move |mut conn, index| {
+            let serving_tx = serving_tx.clone();
+            let snap_tx = snap_tx.clone();
+            let go = Arc::clone(&go_in);
+            async move {
+                assert!(conn.authenticate(&vk, V1).await);
+                if index == 0 {
+                    assert!(conn.await_ping().await);
+                    let _ = serving_tx.send(());
+                    let _ = conn.expect_close().await;
+                } else {
+                    // Keep reading while waiting, so pings are answered.
+                    tokio::select! {
+                        () = go.notified() => {}
+                        () = async { while conn.recv().await.is_some() {} } => {}
+                    }
+                    conn.send_text(&request(1, SNAPSHOT)).await;
+                    let _ = snap_tx.send(responses(&mut conn, 1).await);
+                    conn.drain().await;
+                }
+            }
+        })
+        .await;
+        let _agent = start_agent_on(
+            server.url(),
+            key,
+            Arc::clone(&c.handler),
+            TIMINGS,
+            c.m.pushes.clone(),
+        );
+        serving.recv().await.unwrap();
+        assert_eq!(
+            c.control("TSS-HC2", Action::Start).await,
+            Response::ControlAccepted
+        );
+        flood(&c.m.pushes, 1100);
+        // The operation finishes although its connection is gone, and is audited.
+        assert!(
+            eventually(Duration::from_secs(10), || {
+                std::fs::read_to_string(&c.audit)
+                    .is_ok_and(|text| text.lines().any(|l| l.contains("\"succeeded\"")))
+            })
+            .await,
+            "the operation did not finish"
+        );
+        go.notify_one();
+        let got = snap.recv().await.unwrap();
+        let [(_, Response::Snapshot { snapshot })] = got.as_slice() else {
+            panic!("no snapshot: {got:?}");
+        };
+        let hc2 = id("TSS-HC2");
+        let state = snapshot
+            .instances
+            .iter()
+            .flat_map(|i| &i.services)
+            .find(|s| s.service == hc2)
+            .unwrap()
+            .state;
+        assert!(
+            matches!(state, RunState::Hc(HcState::Waiting | HcState::Connected)),
+            "{state:?}"
+        );
+    })
+    .await
+    .expect("lag operation test timed out");
 }

@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime};
 use agent_core::config::DISCOVERED_FILE;
 use agent_host::mock::MockHost;
 use agent_host::service_sid::service_sid;
-use agent_host::{ManualClock, SERVICE_NAME, ScmState};
+use agent_host::{ManualClock, ProcessWait, SERVICE_NAME, ScmState};
 
 use super::fake::{Call, FakeSetup};
 use super::{Env, InstallError, Report, install, uninstall};
@@ -390,6 +390,50 @@ fn stop_timeout_aborts_before_copy() {
             .changes()
             .iter()
             .any(|c| matches!(c, Change::Service(..)))
+    );
+}
+
+/// The old process couldn't be opened: install still swaps and restarts, and says it waited
+/// for Stopped only.
+#[test]
+fn update_goes_on_when_the_process_wait_was_skipped() {
+    let mut h = Host::new();
+    h.setup.process_wait = Some(ProcessWait::Skipped("access denied (os error 5)".into()));
+    h.installed(ScmState::Running);
+    let report = h.install();
+    assert!(report.result.is_ok(), "{report:?}");
+    assert!(
+        has(
+            &report,
+            "can't watch the old process (access denied (os error 5)); waited for Stopped only"
+        ),
+        "{:?}",
+        report.lines
+    );
+    assert!(
+        matches!(
+            &h.setup.calls()[..],
+            [Call::Stop(..), Call::Update(..), Call::Start(..)]
+        ),
+        "{:?}",
+        h.setup.calls()
+    );
+    assert_eq!(std::fs::read(h.target()).unwrap(), b"new build");
+}
+
+#[test]
+fn stop_timeout_message_says_the_service_may_be_stopped() {
+    let mut h = Host::new();
+    h.setup.stop_error = Some(io::ErrorKind::TimedOut);
+    h.installed(ScmState::Running);
+    let report = h.install();
+    let message = message(&report);
+    assert!(
+        message.contains("didn't finish stopping within 60 s")
+            && message.contains("the service may be stopped while its process still exits")
+            && message.contains("nothing else was changed")
+            && message.contains("Rerun install once it has exited"),
+        "{message}"
     );
 }
 
@@ -880,6 +924,24 @@ fn purge_dry_run_prints_only_changes_with_would() {
 }
 
 #[test]
+fn uninstall_goes_on_when_the_process_wait_was_skipped() {
+    let mut h = Host::new();
+    h.installed(ScmState::Running);
+    h.setup.process_wait = Some(ProcessWait::Skipped("access denied (os error 5)".into()));
+    let report = h.uninstall(false, false);
+    assert!(report.result.is_ok(), "{report:?}");
+    assert!(
+        has(
+            &report,
+            "can't watch the old process (access denied (os error 5)); waited for Stopped only"
+        ),
+        "{:?}",
+        report.lines
+    );
+    assert_eq!(h.setup.state(SERVICE_NAME), None);
+}
+
+#[test]
 fn uninstall_stop_timeout_deletes_nothing() {
     let mut h = Host::new();
     h.setup.stop_error = Some(io::ErrorKind::TimedOut);
@@ -889,6 +951,14 @@ fn uninstall_stop_timeout_deletes_nothing() {
     assert_eq!(h.setup.state(SERVICE_NAME), Some(ScmState::Running));
     assert!(h.target().is_file());
     assert_eq!(h.security.changes(), []);
+    let message = message(&report);
+    assert!(
+        message.contains("didn't finish stopping within 60 s")
+            && message.contains("the service may be stopped while its process still exits")
+            && message.contains("nothing else was changed")
+            && message.contains("Rerun uninstall once it has exited"),
+        "{message}"
+    );
 }
 
 fn message(report: &Report) -> String {
@@ -959,7 +1029,7 @@ fn non_admin_owned_config_dir_refuses_before_any_change() {
         let message = message(&report);
         assert!(
             message.contains(&h.config_dir.display().to_string())
-                && message.contains("owned by a non-admin; delete it and rerun install"),
+                && message.contains(&refusal(&h.config_dir, owner)),
             "{message}"
         );
         assert_eq!(h.security.changes(), [], "{owner}");
@@ -1043,6 +1113,9 @@ fn admin_with_user_default_owner_installs_owned_by_administrators() {
     assert!(!dacl.contains(USER), "{dacl}");
     assert_eq!(std::fs::read(h.target()).unwrap(), b"new build");
 
+    // The key file: on Windows `private_file::create` makes it `O:BA`; the fake doesn't see
+    // that write, so it would show the creator.
+    h.security.set_owner(&h.config_dir.join(KEY_FILE), "BA");
     // A rerun finds everything owned by Administrators.
     let second = h.install();
     assert!(second.result.is_ok(), "{second:?}");
@@ -1067,4 +1140,259 @@ fn service_marked_for_deletion_says_what_to_close() {
             "{message}"
         );
     }
+}
+
+/// Rewrites `agent.toml`'s allowlist to also permit `ASG-HC1`.
+fn allowlist_asg_hc1(h: &Host) {
+    let file = h.config_dir.join("agent.toml");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let widened = text.replace(r#"include = ["TSS*"]"#, r#"include = ["TSS*", "ASG-HC1"]"#);
+    assert_ne!(widened, text);
+    std::fs::write(&file, widened).unwrap();
+}
+
+/// A DACL `edit_dacl` can't understand.
+const GARBLED_DACL: &str = "not a dacl";
+
+#[test]
+fn purge_skips_unrelated_unreadable_services() {
+    let h = Host::new();
+    h.installed_and_discovered();
+    h.mock
+        .set_unreadable_services(vec!["SomeOtherSvc".to_owned()]);
+    let report = h.uninstall(true, false);
+    assert!(report.result.is_ok(), "{report:?}");
+    assert!(
+        report
+            .lines
+            .iter()
+            .any(|l| l.starts_with("skip ") && l.contains("SomeOtherSvc")),
+        "{:?}",
+        report.lines
+    );
+    assert!(!h.config_dir.exists());
+    for s in GRANTED {
+        assert!(!has_agent_grant(&h.security.service(s).unwrap()), "{s}");
+    }
+}
+
+#[test]
+fn purge_fails_on_an_unreadable_discovered_service() {
+    // With agent.toml (TSS-HC1 is allowlisted too) and without it (discovered.toml only).
+    for agent_toml in [true, false] {
+        let h = Host::new();
+        h.installed_and_discovered();
+        if !agent_toml {
+            std::fs::remove_file(h.config_dir.join("agent.toml")).unwrap();
+        }
+        h.mock.set_unreadable_services(vec!["TSS-HC1".to_owned()]);
+        let changes = h.security.changes();
+
+        let dry = h.uninstall(true, true);
+        assert_eq!(step(&dry), Some("revoke"), "{agent_toml}: {dry:?}");
+        assert_eq!(h.security.changes(), changes, "{agent_toml}");
+        assert_blocks(&dry, "TSS-HC1");
+
+        let report = h.uninstall(true, false);
+        assert_eq!(step(&report), Some("revoke"), "{agent_toml}: {report:?}");
+        assert_eq!(message(&dry), message(&report));
+        assert!(message(&report).contains("TSS-HC1"), "{}", message(&report));
+        assert!(h.config_dir.is_dir());
+        assert!(h.config_dir.join(DISCOVERED_FILE).is_file());
+        assert_blocks(&report, "TSS-HC1");
+        assert!(
+            !has(&report, &format!("deleted {}", h.config_dir.display())),
+            "{:?}",
+            report.lines
+        );
+        assert_eq!(
+            has(&report, "agent.toml missing"),
+            !agent_toml,
+            "{:?}",
+            report.lines
+        );
+    }
+}
+
+#[test]
+fn purge_fails_on_an_unreadable_dacl_of_an_allowlisted_service() {
+    let h = Host::new();
+    h.installed_and_discovered();
+    allowlist_asg_hc1(&h);
+    h.security.set_service("ASG-HC1", GARBLED_DACL);
+    let report = h.uninstall(true, false);
+    assert_eq!(step(&report), Some("revoke"), "{report:?}");
+    assert!(message(&report).contains("ASG-HC1"), "{}", message(&report));
+    assert!(h.config_dir.is_dir());
+    assert!(h.config_dir.join(DISCOVERED_FILE).is_file());
+    assert_blocks(&report, "ASG-HC1");
+    // The grants that could be read are taken back all the same.
+    for s in GRANTED {
+        assert!(!has_agent_grant(&h.security.service(s).unwrap()), "{s}");
+    }
+
+    // Without a readable agent.toml only discovered.toml counts: ASG-HC1 is skipped.
+    for unreadable in [false, true] {
+        let h = Host::new();
+        h.installed_and_discovered();
+        let agent = h.config_dir.join("agent.toml");
+        std::fs::remove_file(&agent).unwrap();
+        if unreadable {
+            std::fs::create_dir(&agent).unwrap();
+        }
+        h.security.set_service("ASG-HC1", GARBLED_DACL);
+        let report = h.uninstall(true, false);
+        assert!(report.result.is_ok(), "{unreadable}: {report:?}");
+        assert!(
+            report
+                .lines
+                .iter()
+                .any(|l| l.starts_with("skip ") && l.contains("ASG-HC1")),
+            "{:?}",
+            report.lines
+        );
+        let notice = if unreadable {
+            "agent.toml can't be read"
+        } else {
+            "agent.toml missing"
+        };
+        assert!(has(&report, notice), "{notice}: {:?}", report.lines);
+        assert!(!h.config_dir.exists());
+    }
+}
+
+#[test]
+fn non_admin_owned_agent_toml_refuses() {
+    for name in ["agent.toml", DISCOVERED_FILE, "notes.txt"] {
+        let h = Host::new();
+        std::fs::create_dir(&h.config_dir).unwrap();
+        h.security.set_path(&h.config_dir, &config_dacl());
+        let path = h.config_dir.join(name);
+        std::fs::write(&path, b"x").unwrap();
+        h.security.set_owner(&path, USER);
+        let report = h.install();
+        assert_eq!(step(&report), Some("config dir"), "{name}: {report:?}");
+        let message = message(&report);
+        assert!(message.contains(&refusal(&path, USER)), "{message}");
+        assert_eq!(h.security.changes(), [], "{name}");
+        assert!(!h.config_dir.join(KEY_FILE).exists());
+    }
+
+    // Not recursive: the agent's account writes its own files under logs\.
+    let h = Host::new();
+    std::fs::create_dir(&h.config_dir).unwrap();
+    h.security.set_path(&h.config_dir, &config_dacl());
+    let logs = h.config_dir.join(LOG_DIR);
+    std::fs::create_dir(&logs).unwrap();
+    h.security.set_path(&logs, &config_dacl());
+    let log = logs.join("agent.log");
+    std::fs::write(&log, b"x").unwrap();
+    h.security.set_owner(&log, USER);
+    let report = h.install();
+    assert!(report.result.is_ok(), "{report:?}");
+}
+
+#[test]
+fn purge_dry_run_with_unreadable_baseline_fails() {
+    let h = Host::new();
+    h.installed_and_discovered();
+    let file = h.config_dir.join(DISCOVERED_FILE);
+    std::fs::write(&file, "not = [toml").unwrap();
+    let changes = h.security.changes();
+    let calls = h.setup.calls();
+    let dacls = granted_dacls(&h.security);
+
+    let dry = h.uninstall(true, true);
+    assert_eq!(step(&dry), Some("revoke"), "{dry:?}");
+    // It printed its lines first.
+    for s in GRANTED {
+        assert!(
+            has(&dry, &format!("would revoke {s}")),
+            "{s}: {:?}",
+            dry.lines
+        );
+    }
+    let line = format!(
+        "would not delete {} (kept: discovered.toml couldn't be read)",
+        h.config_dir.display()
+    );
+    assert!(dry.lines.contains(&line), "{line}: {:?}", dry.lines);
+    // Nothing changed.
+    assert_eq!(h.security.changes(), changes);
+    assert_eq!(h.setup.calls(), calls);
+    assert_eq!(granted_dacls(&h.security), dacls);
+    assert_eq!(std::fs::read(&file).unwrap(), b"not = [toml");
+    assert!(h.program_dir.join("tss-gameserver-agent.exe").is_file());
+
+    // The same error as the real run.
+    let real = h.uninstall(true, false);
+    assert_eq!(step(&real), Some("revoke"), "{real:?}");
+    assert_eq!(message(&dry), message(&real));
+}
+
+/// The refusal for `path` owned by the non-admin `sid`.
+fn refusal(path: &Path, sid: &str) -> String {
+    let path = path.display();
+    format!(
+        "{path} is owned by a non-admin ({sid}); inspect it, then take ownership with \
+         icacls \"{path}\" /setowner *S-1-5-32-544 or delete it, and rerun install"
+    )
+}
+
+/// `name` is printed as blocking the purge, not as skipped.
+fn assert_blocks(report: &Report, name: &str) {
+    let line = format!("can't read {name} (not revoked; blocks the purge)");
+    assert!(report.lines.contains(&line), "{line}: {:?}", report.lines);
+    assert!(
+        !report
+            .lines
+            .iter()
+            .any(|l| l.starts_with("skip ") && l.contains(name)),
+        "{:?}",
+        report.lines
+    );
+}
+
+#[test]
+fn user_owned_agent_toml_from_the_installer_is_reset_to_administrators() {
+    // Elevated with UAC off: a hand-written agent.toml is owned by the installing account.
+    let mut h = Host::new();
+    h.security.user = Some(USER.to_owned());
+    std::fs::create_dir(&h.config_dir).unwrap();
+    h.security.set_path(&h.config_dir, &config_dacl());
+    let agent = h.config_dir.join("agent.toml");
+    std::fs::write(&agent, b"x").unwrap();
+    h.security.set_owner(&agent, USER);
+    let report = h.install();
+    assert!(report.result.is_ok(), "{report:?}");
+    let sd = agent_host::Security::path_security(&h.security, &agent)
+        .unwrap()
+        .unwrap();
+    assert!(sd.starts_with("O:BAD:"), "{sd}");
+    let line = format!(
+        "owner of {} set to Administrators (was the installing account)",
+        agent.display()
+    );
+    assert!(report.lines.contains(&line), "{line}: {:?}", report.lines);
+
+    // Another account's file still refuses, before any change.
+    let mut h = Host::new();
+    h.security.user = Some(USER.to_owned());
+    std::fs::create_dir(&h.config_dir).unwrap();
+    h.security.set_path(&h.config_dir, &config_dacl());
+    let other = "S-1-5-21-1-2-3-1002";
+    let notes = h.config_dir.join("notes.txt");
+    std::fs::write(&notes, b"x").unwrap();
+    h.security.set_owner(&notes, other);
+    let agent = h.config_dir.join("agent.toml");
+    std::fs::write(&agent, b"x").unwrap();
+    h.security.set_owner(&agent, USER);
+    let report = h.install();
+    assert_eq!(step(&report), Some("config dir"), "{report:?}");
+    assert!(
+        message(&report).contains(&refusal(&notes, other)),
+        "{}",
+        message(&report)
+    );
+    assert_eq!(h.security.changes(), []);
 }

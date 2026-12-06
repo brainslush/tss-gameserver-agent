@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 use agent_protocol::{GroupId, Milestone, PlaceholderValues, Severity};
 use regex::Regex;
 
-use crate::logs::{Entry, EntryKind, EntryParser, ResumePoint};
+use crate::logs::{Entry, EntryKind, EntryParser, LineMasker, ResumePoint};
 use crate::time::LocalSecs;
 
 use super::config::PatternsConfig;
@@ -106,8 +106,13 @@ pub enum Located {
     /// The entry starts at `offset`; a parse resumed there with `at` as its anchor dates the
     /// entries as the first parse did. `at` is the entry's time, except for the first entry,
     /// where it is the anchor the file was read with (an undated header has no time of its
-    /// own, but dates the short timestamps after it).
-    Dense { offset: u64, at: Option<LocalSecs> },
+    /// own, but dates the short timestamps after it). `masker`: what the lines before the
+    /// entry left, so the parse masks as the first one did.
+    Dense {
+        offset: u64,
+        at: Option<LocalSecs>,
+        masker: LineMasker,
+    },
     /// The entry is found by resuming the parser at `from`, the entry `from_index`, and
     /// parsing on.
     Sparse { from: ResumePoint, from_index: u64 },
@@ -222,6 +227,9 @@ pub struct FileIndex {
     times: Vec<Option<LocalSecs>>,
     /// The resume point of entry `k * CHECKPOINT_EVERY`, per `k`.
     checkpoints: Vec<ResumePoint>,
+    /// The entries whose masker is not clean (a password value may start them), with it,
+    /// ascending. Rare, so kept in sparse mode too.
+    masked_starts: Vec<(u64, LineMasker)>,
     /// Per group id.
     stats: Vec<Stats>,
     /// The pattern milestones, by entry index, ascending.
@@ -247,6 +255,7 @@ impl FileIndex {
             groups: Vec::new(),
             times: Vec::new(),
             checkpoints: Vec::new(),
+            masked_starts: Vec::new(),
             stats: Vec::new(),
             milestones: Vec::new(),
             memory_bytes: config.memory_bytes(),
@@ -276,6 +285,9 @@ impl FileIndex {
             }
             self.stats[g].add(index, entry, &classified);
             self.groups.push(classified.group);
+            if !entry.masker.is_clean() {
+                self.masked_starts.push((index, entry.masker));
+            }
             if let Some(m) = milestone(entry) {
                 self.milestones.push((index, m));
             }
@@ -311,6 +323,7 @@ impl FileIndex {
         self.groups.shrink_to_fit();
         self.times.shrink_to_fit();
         self.checkpoints.shrink_to_fit();
+        self.masked_starts.shrink_to_fit();
         self.milestones.shrink_to_fit();
     }
 
@@ -400,6 +413,10 @@ impl FileIndex {
         Some(Located::Dense {
             offset: *self.offsets.get(i)?,
             at,
+            masker: self
+                .masked_starts
+                .binary_search_by_key(&index, |&(i, _)| i)
+                .map_or_else(|_| LineMasker::default(), |k| self.masked_starts[k].1),
         })
     }
 
@@ -450,6 +467,7 @@ impl FileIndex {
     fn fixed_bytes(&self) -> usize {
         size_of::<Self>()
             + self.checkpoints.capacity() * size_of::<ResumePoint>()
+            + self.masked_starts.capacity() * size_of::<(u64, LineMasker)>()
             + self.milestones.capacity() * size_of::<(u64, Milestone)>()
             + self.stats.capacity() * size_of::<Stats>()
             + self.stats.iter().map(Stats::approx_bytes).sum::<usize>()

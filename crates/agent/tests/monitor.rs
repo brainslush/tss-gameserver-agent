@@ -3,14 +3,24 @@
 
 mod harness;
 
-use std::time::Duration;
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
-use agent::monitor::snapshot;
-use agent_host::HostBackend;
-use agent_protocol::{HcState, InstanceId, Push, RunState, ServiceState};
+use agent::monitor::{self, Settings, snapshot};
+use agent_core::config::WinPath;
+use agent_core::topology::Topology;
+use agent_host::mock::{MockFile, MockHost};
+use agent_host::{
+    A2sInfo, Clock, DirEntry, EventSink, GameProcess, HostBackend, HostError, HostEvent,
+    ServiceInfo, ServiceStatus, Watch,
+};
+use agent_protocol::{HcState, InstanceId, Push, RunState, ServiceId, ServiceState};
 use harness::{
-    COMBAT_DIR, HC1_DIR, RUNNING_RPT, id, monitored, monitored_with, next_push, next_state, path,
-    secs, state_of,
+    COMBAT_DIR, HC1_DIR, PausedClock, RUNNING_RPT, config, id, monitored, monitored_with,
+    next_push, next_state, path, secs, state_of,
 };
 
 fn server_state(s: ServiceState) -> RunState {
@@ -250,4 +260,156 @@ async fn unreadable_start_times_still_show_a_connected_hc() {
         state_of(&m.monitor, &id("TSS Combat Server")),
         RunState::Server(ServiceState::InBrowser | ServiceState::Online)
     ));
+}
+
+/// The mock host, counting the monitor's re-reads and keeping the watch's sink, so a test can
+/// queue host events before the monitor's loop runs.
+struct Counting {
+    inner: MockHost,
+    /// `status` calls: one per service re-read.
+    status: AtomicUsize,
+    /// `list_dir` calls per directory, lower-cased.
+    listed: Mutex<BTreeMap<String, usize>>,
+    sink: Mutex<Option<EventSink>>,
+}
+
+impl Counting {
+    fn statuses(&self) -> usize {
+        self.status.load(Ordering::SeqCst)
+    }
+
+    fn listings(&self, dir: &str) -> usize {
+        self.listed
+            .lock()
+            .unwrap()
+            .get(&dir.to_ascii_lowercase())
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn send(&self, event: HostEvent) {
+        let sink = self.sink.lock().unwrap().clone().unwrap();
+        sink(event);
+    }
+}
+
+impl HostBackend for Counting {
+    type File = MockFile;
+
+    fn services(&self) -> Result<Vec<ServiceInfo>, HostError> {
+        self.inner.services()
+    }
+    fn status(&self, s: &ServiceId) -> Result<ServiceStatus, HostError> {
+        self.status.fetch_add(1, Ordering::SeqCst);
+        self.inner.status(s)
+    }
+    fn start(&self, s: &ServiceId) -> Result<(), HostError> {
+        self.inner.start(s)
+    }
+    fn stop(&self, s: &ServiceId) -> Result<(), HostError> {
+        self.inner.stop(s)
+    }
+    fn game_process(&self, s: &ServiceId) -> Result<Option<GameProcess>, HostError> {
+        self.inner.game_process(s)
+    }
+    fn udp_port_in_use(&self, port: u16) -> Result<bool, HostError> {
+        self.inner.udp_port_in_use(port)
+    }
+    fn list_dir(&self, dir: &WinPath) -> Result<Vec<DirEntry>, HostError> {
+        *self
+            .listed
+            .lock()
+            .unwrap()
+            .entry(dir.as_str().to_ascii_lowercase())
+            .or_default() += 1;
+        self.inner.list_dir(dir)
+    }
+    fn open_shared(&self, file: &WinPath) -> Result<MockFile, HostError> {
+        self.inner.open_shared(file)
+    }
+    fn a2s_info(&self, addr: SocketAddr) -> Result<Option<A2sInfo>, HostError> {
+        self.inner.a2s_info(addr)
+    }
+    fn watch(
+        &self,
+        services: &[ServiceId],
+        dirs: &[WinPath],
+        sink: EventSink,
+    ) -> Result<Watch, HostError> {
+        *self.sink.lock().unwrap() = Some(Arc::clone(&sink));
+        self.inner.watch(services, dirs, sink)
+    }
+    fn utc_offset(&self, at: SystemTime) -> Result<i32, HostError> {
+        self.inner.utc_offset(at)
+    }
+}
+
+/// The monitor over a [`Counting`] host; its first full read is done when this returns.
+async fn counted() -> (Arc<Counting>, monitor::MonitorHandle) {
+    let clock: Arc<dyn Clock> = Arc::new(PausedClock::new());
+    let host = Arc::new(Counting {
+        inner: MockHost::new(Arc::clone(&clock)).unwrap(),
+        status: AtomicUsize::new(0),
+        listed: Mutex::new(BTreeMap::new()),
+        sink: Mutex::new(None),
+    });
+    let config = config();
+    let (pushes, _) = tokio::sync::broadcast::channel(1024);
+    let (handle, _task) = monitor::spawn(
+        Arc::clone(&host),
+        Arc::new(Topology::from_config(&config)),
+        config.allowlist().clone(),
+        Settings::new(config.follow_interval()),
+        clock,
+        pushes,
+    )
+    .await
+    .unwrap();
+    (host, handle)
+}
+
+fn hc1_created(n: usize) -> HostEvent {
+    HostEvent::FileCreated {
+        dir: WinPath::parse(HC1_DIR).unwrap(),
+        name: format!("file{n}.log"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn burst_of_events_rereads_once() {
+    // One Resync after a burst: one full re-read, and no per-directory re-read besides it.
+    let (host, monitor) = counted().await;
+    let services = monitor.table().borrow().services.len();
+    let (statuses, listings) = (host.statuses(), host.listings(HC1_DIR));
+    let mut dir_events = monitor.dir_events();
+    for n in 0..50 {
+        host.send(hc1_created(n));
+    }
+    host.send(HostEvent::Resync);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(host.statuses() - statuses, services);
+    assert_eq!(host.listings(HC1_DIR) - listings, 1);
+    // The log registry still hears every event.
+    let mut forwarded = 0;
+    while dir_events.try_recv().is_ok() {
+        forwarded += 1;
+    }
+    assert_eq!(forwarded, 51);
+
+    // A burst in one directory: that directory is re-read once.
+    let (statuses, listings) = (host.statuses(), host.listings(HC1_DIR));
+    for n in 0..50 {
+        host.send(hc1_created(n));
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(host.listings(HC1_DIR) - listings, 1);
+    assert_eq!(host.statuses() - statuses, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_restores_a_dropped_dir_watch() {
+    let m = monitored().await;
+    let before = m.host.watch_retries();
+    tokio::time::sleep(Settings::new(Duration::from_millis(250)).recheck_every + secs(1)).await;
+    assert_eq!(m.host.watch_retries(), before + 1);
 }

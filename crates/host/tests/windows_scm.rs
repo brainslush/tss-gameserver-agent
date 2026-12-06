@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use agent_host::{
-    EventSink, HostBackend, HostError, HostEvent, RECOVERY, RECOVERY_RESET, ScmState, ServiceSetup,
-    ServiceSpec, ServiceStatus, StartMode, WindowsHost, WindowsSetup,
+    EventSink, HostBackend, HostError, HostEvent, ProcessExit, RECOVERY, RECOVERY_RESET, ScmState,
+    ServiceSetup, ServiceSpec, ServiceStatus, StartMode, WindowsHost, WindowsSetup,
 };
 use agent_protocol::ServiceId;
 use windows_service::service::{
@@ -189,6 +189,48 @@ fn install_query_start_stop() {
 
     installed.set_disabled();
     assert_eq!(host.start(&id), Err(HostError::Disabled));
+}
+
+#[test]
+#[ignore = "needs admin; CI runs it"]
+fn stop_returns_after_the_process_exited() {
+    let name = format!("tss agent stop test {}", std::process::id());
+    let _installed = Installed::new(&name);
+    let id = ServiceId::try_from(name.as_str()).unwrap();
+    let host = WindowsHost::new();
+    host.start(&id).unwrap();
+    let pid = wait_for(&host, &id, ScmState::Running).pid.unwrap();
+
+    WindowsSetup::new()
+        .stop(&name, Duration::from_secs(60))
+        .unwrap();
+    // The old process is gone: it can't be opened any more, or it is already signalled.
+    if let Some(process) = ProcessExit::open(pid).unwrap() {
+        assert!(process.wait(Duration::ZERO).unwrap(), "{pid} still runs");
+    }
+    // Already stopped: returns at once.
+    let t0 = Instant::now();
+    WindowsSetup::new()
+        .stop(&name, Duration::from_secs(60))
+        .unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+#[ignore = "needs admin; CI runs it"]
+fn service_listing_lists_a_readable_service() {
+    let name = format!("tss agent listing test {}", std::process::id());
+    let _installed = Installed::new(&name);
+    let host = WindowsHost::new();
+    let listing = host.service_listing().unwrap();
+    assert!(
+        listing.services.iter().any(|s| s.name.as_str() == name),
+        "{:?}",
+        listing.unreadable
+    );
+    assert!(!listing.unreadable.contains(&name));
+    let services = host.services().unwrap();
+    assert!(services.iter().any(|s| s.name.as_str() == name));
 }
 
 /// Polls `query` until `done` holds for its result; panics after `limit`.

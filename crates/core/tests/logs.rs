@@ -2,8 +2,12 @@
 #![expect(clippy::unwrap_used, reason = "test inputs are valid literals")]
 
 use agent_core::logs::{
-    Entry, EntryKind, EntryParser, MAX_RECORD, MAX_TEXT, ResumePoint, ScriptError,
+    Entry, EntryKind, EntryParser, LineMasker, MAX_RECORD, MAX_TEXT, MemSource, ResumePoint,
+    ScriptError, read_entries,
 };
+use agent_core::patterns::{FileIndex, PatternsConfig};
+use std::fmt::Write as _;
+
 use agent_core::time::LocalSecs;
 use proptest::prelude::*;
 
@@ -233,6 +237,7 @@ fn log_bytes() -> impl Strategy<Value = Vec<u8>> {
         Just("File C:\\x.sqf..., line 3".to_owned()),
         Just(">".to_owned()),
         Just("-password=x".to_owned()),
+        Just("password =".to_owned()),
         "[a-z ]{0,8}",
     ];
     proptest::collection::vec(piece, 0..60).prop_map(|p| p.concat().into_bytes())
@@ -262,6 +267,7 @@ fn resumed(bytes: &[u8], anchor: Option<LocalSecs>, i: usize) -> (Vec<Entry>, Ve
             offset: 0,
             at: None,
             crlf: true,
+            masker: LineMasker::default(),
         },
         |e| p.resume_point(e),
     );
@@ -633,5 +639,203 @@ mod addressing {
             src.resolve(&id, &files).unwrap().as_str(),
             format!(r"{COMBAT}\arma3server_x64_2026-12-04_01-46-20.rpt")
         );
+    }
+}
+
+// ---- #15: a password value on the line after its key ----------------------------------------
+
+/// A made-up value, never a real password.
+const VALUE: &str = "hunter2";
+
+/// CRLF records: the value as an entry's first record (entry 2), as a continuation record
+/// (entry 4), after a bare LF inside a record (entry 5), as a script error's expression
+/// record (entry 7), and as a script error's quoted code after a bare LF (entry 8).
+fn split_password_log() -> String {
+    [
+        " 0:00:01 start\r\n",
+        " 0:00:02 config password =\r\n",
+        " 0:00:03 hunter2\r\n",
+        " 0:00:04 next\r\n",
+        " 0:00:05 block password =\r\n",
+        "hunter2\r\n",
+        " 0:00:06 soft password =\nhunter2\r\n",
+        " 0:00:07 serverCommandPassword=\r\n",
+        " 0:00:08 Error in expression <hunter2>\r\n",
+        " 0:00:08   Error position: <foo>\r\n",
+        " 0:00:09 Error in expression <_password =\nhunter2>\r\n",
+        " 0:00:10 end\r\n",
+    ]
+    .concat()
+}
+
+fn assert_no_value(entries: &[Entry]) {
+    for e in entries {
+        assert!(!e.text.contains(VALUE), "{e:?}");
+        assert!(!format!("{:?}", e.kind).contains(VALUE), "{e:?}");
+    }
+}
+
+#[test]
+fn value_on_the_next_entry_is_masked() {
+    let e = parse(split_password_log().as_bytes(), Some(at(4, 0, 0, 0)));
+    assert_eq!(e[1].text, "config password =***");
+    assert!(e[1].masker.is_clean());
+    assert_eq!(e[2].text, "***");
+    assert!(!e[2].masker.is_clean());
+    assert!(e[3].masker.is_clean());
+    assert_eq!(e[3].text, "next");
+    assert_no_value(&e);
+}
+
+#[test]
+fn value_on_a_continuation_line_is_masked() {
+    let e = parse(split_password_log().as_bytes(), Some(at(4, 0, 0, 0)));
+    assert_eq!(e[4].text, "block password =***\n***");
+    assert_eq!(e[5].text, "soft password =***\n***");
+    assert!(!e[7].masker.is_clean());
+    assert_eq!(e[7].text, "***\n  Error position: <foo>");
+    assert!(matches!(e[7].kind, EntryKind::ScriptError(_)), "{:?}", e[7]);
+    let EntryKind::ScriptError(error) = &e[8].kind else {
+        panic!("{:?}", e[8]);
+    };
+    assert_eq!(error.expression, "_password =***\n***");
+    assert_no_value(&e);
+}
+
+#[test]
+fn resume_after_a_dangling_line_masks() {
+    let bytes = split_password_log().into_bytes();
+    let mut p = EntryParser::new(Some(at(4, 0, 0, 0)));
+    let full = p.feed(&bytes);
+    let point = p.resume_point(&full[2]);
+    assert!(!point.masker.is_clean());
+    let start = usize::try_from(point.offset).unwrap();
+    let mut r = EntryParser::resume(point);
+    let mut tail = r.feed(&bytes[start..]);
+    tail.extend(r.finish());
+    assert_eq!(tail[0].text, "***");
+    assert!(!tail[0].masker.is_clean());
+    assert_no_value(&tail);
+}
+
+/// `n` filler entries, then the split password, so the value entry is entry `n + 1`.
+fn split_after(n: usize) -> Vec<u8> {
+    let mut out = String::new();
+    for i in 0..n {
+        writeln!(out, " 0:00:01 filler {i}\r").unwrap();
+    }
+    out.push_str(" 0:00:02 password =\r\n 0:00:03 hunter2\r\n 0:00:04 after\r\n");
+    out.into_bytes()
+}
+
+#[test]
+fn dense_and_sparse_locate_carry_the_flag() {
+    // The value is entry 1024: a checkpoint, so the sparse index resumes right on it.
+    let bytes = split_after(1023);
+    for sparse in [false, true] {
+        let mut p = EntryParser::new(Some(at(4, 0, 0, 0)));
+        let mut index = FileIndex::new(&PatternsConfig::default());
+        let fed = p.feed(&bytes);
+        index.push(&fed, &p);
+        let last = p.clone();
+        index.push(&p.finish(), &last);
+        if sparse {
+            index.make_sparse();
+        }
+        assert_eq!(index.is_sparse(), sparse);
+        let located = index.locate(1024).unwrap();
+        let got = read_entries(
+            &mut MemSource::new(&bytes),
+            located,
+            1024,
+            &[1024, 1025],
+            index.crlf(),
+        )
+        .unwrap();
+        assert_eq!(got[0].0, 1024);
+        assert_eq!(got[0].1.text, "***", "sparse: {sparse}");
+        assert!(!got[0].1.masker.is_clean());
+        assert_eq!(got[1].1.text, "after");
+    }
+}
+
+#[test]
+fn masking_keeps_ranges_and_kinds() {
+    let log = split_password_log();
+    // The same bytes with no key left: nothing dangles, nothing is masked.
+    let plain = log
+        .replace("password", "xxxxxxxx")
+        .replace("Password", "Xxxxxxxx");
+    let masked = parse(log.as_bytes(), Some(at(4, 0, 0, 0)));
+    let unmasked = parse(plain.as_bytes(), Some(at(4, 0, 0, 0)));
+    assert!(unmasked.iter().all(|e| e.masker.is_clean()));
+    assert!(unmasked.iter().any(|e| e.text.contains(VALUE)));
+    assert_eq!(masked.len(), unmasked.len());
+    for (m, u) in masked.iter().zip(&unmasked) {
+        assert_eq!(m.range, u.range);
+        assert_eq!(m.at, u.at);
+        assert_eq!(
+            std::mem::discriminant(&m.kind),
+            std::mem::discriminant(&u.kind),
+            "{m:?} vs {u:?}"
+        );
+    }
+}
+
+// ---- Fix round 1: every record-level mask is kept -------------------------------------------
+
+/// The reviewer's records, each a CRLF record with bare LFs inside (in a CRLF file), and the
+/// made-up value
+/// that the old record-level `redact` hid in it.
+const RECORD_CASES: &[(&str, &str)] = &[
+    ("x -password=\"ab\ncdSECRET\" y", "SECRET"),
+    ("x -password=\"ab\ncd\nefSECRET\" y", "SECRET"),
+    ("password\n= SECRET1;", "SECRET1"),
+    ("password =\n\nSECRET2", "SECRET2"),
+    ("password\n=\nSECRET3", "SECRET3"),
+    ("password =   \n   \nSECRET5", "SECRET5"),
+];
+
+#[test]
+fn record_level_masks_are_kept_in_entry_text() {
+    for &(record, value) in RECORD_CASES {
+        assert!(
+            !agent_core::logs::redact(record).contains(value),
+            "{record:?}"
+        );
+        // A CRLF line first: the first line end makes it a CRLF file.
+        let bytes = format!(" 0:00:00 a\r\n 0:00:01 {record}\r\n 0:00:02 next\r\n");
+        let e = parse(bytes.as_bytes(), Some(at(4, 0, 0, 0)));
+        assert_eq!(e.len(), 3, "{record:?}: {e:?}");
+        assert_no_secret(&e, value, record);
+    }
+}
+
+#[test]
+fn record_level_masks_are_kept_in_script_error_fields() {
+    let blocks = [
+        (
+            " 0:00:01 Error in expression <_password\n= SECRET4;>\r\n 0:00:01   Error position: <x>\r\n",
+            "SECRET4",
+        ),
+        (
+            " 0:00:01 Error in expression <x -password=\"ab\ncdSECRET6\" y>\r\n 0:00:01   Error position: <x -password=\"ab\ncdSECRET7\" y>\r\n 0:00:01   Error x -password=\"ab\ncdSECRET8\" y\r\n",
+            "SECRET",
+        ),
+    ];
+    for (bytes, value) in blocks {
+        let bytes = format!(" 0:00:00 a\r\n{bytes} 0:00:02 next\r\n");
+        let e = parse(bytes.as_bytes(), Some(at(4, 0, 0, 0)));
+        assert!(matches!(e[1].kind, EntryKind::ScriptError(_)), "{e:?}");
+        assert_no_secret(&e, value, &bytes);
+    }
+}
+
+fn assert_no_secret(entries: &[Entry], value: &str, what: &str) {
+    for e in entries {
+        assert!(!e.text.contains(value), "{what:?}: {e:?}");
+        if let EntryKind::ScriptError(error) = &e.kind {
+            assert!(!format!("{error:?}").contains(value), "{what:?}: {error:?}");
+        }
     }
 }

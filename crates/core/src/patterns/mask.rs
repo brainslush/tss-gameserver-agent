@@ -137,7 +137,8 @@ pub(crate) fn mask_into<'a>(line: &'a str, out: &mut Vec<Masked<'a>>) {
 /// `tokens`' buffer, emptied, for tokens of another line.
 pub(crate) fn recycle<'b>(mut tokens: Vec<Masked<'_>>) -> Vec<Masked<'b>> {
     tokens.clear();
-    // Collecting an emptied vector into one of the same layout reuses its buffer.
+    // Collecting an emptied vector into one of the same layout usually reuses its buffer,
+    // but std does not promise it: only the empty result is relied on.
     tokens.into_iter().map(|_| unreachable!()).collect()
 }
 
@@ -396,15 +397,33 @@ mod tests {
     }
 
     #[test]
-    fn recycle_keeps_the_buffer() {
+    fn a_recycled_buffer_masks_like_a_fresh_one() {
+        // Whether `recycle` keeps the allocation is std's business; what matters is that no
+        // token of the previous line survives into the next one.
+        let lines: Vec<String> = (0..1000)
+            .map(|i| match i % 4 {
+                0 => format!("a {i} b"),
+                1 => format!("path /x/{i}/y \"q{i}\" 0x{i:x}f"),
+                2 => String::new(),
+                _ => format!("c{i}"),
+            })
+            .collect();
         let mut tokens = Vec::new();
-        mask_into("a 1 b", &mut tokens);
-        let capacity = tokens.capacity();
-        let line = String::from("c");
-        let mut again = recycle(tokens);
-        assert_eq!(again.capacity(), capacity);
-        mask_into(&line, &mut again);
-        assert_eq!(again[0].template, "c");
+        for line in &lines {
+            let mut next = recycle(tokens);
+            assert_eq!(next.len(), 0);
+            mask_into(line, &mut next);
+            let got: Vec<(String, String)> = next
+                .iter()
+                .map(|t| (t.template.to_string(), original_text(t)))
+                .collect();
+            let want: Vec<(String, String)> = mask(line)
+                .into_iter()
+                .map(|t| (t.template.clone(), original_text(&t)))
+                .collect();
+            assert_eq!(got, want, "{line:?}");
+            tokens = next;
+        }
     }
 
     proptest! {

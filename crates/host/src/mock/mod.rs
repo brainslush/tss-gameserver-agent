@@ -12,7 +12,7 @@ mod services;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Barrier, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::SystemTime;
 
 use agent_core::config::WinPath;
@@ -20,7 +20,7 @@ use agent_protocol::ServiceId;
 
 use crate::{
     A2sInfo, Clock, DirEntry, EventSink, GameProcess, HostBackend, HostError, HostEvent, ScmState,
-    ServiceInfo, ServiceStatus, StartMode, Watch,
+    ServiceInfo, ServiceListing, ServiceStatus, StartMode, Watch,
 };
 use files::{Data, Files};
 use rpt::Script;
@@ -49,6 +49,8 @@ struct State {
     files: Files,
     watchers: Vec<Watcher>,
     next_watcher: u64,
+    /// How often a watch was asked to re-open what it lost.
+    watch_retries: usize,
     /// Changes not yet delivered to the watchers.
     changes: Vec<Change>,
     /// The host's UTC offset in seconds at a time (RPT names and stamps are local time).
@@ -57,6 +59,10 @@ struct State {
     failing_reads: BTreeMap<ServiceId, u32>,
     /// Whether game start times are unreadable (as for an unprivileged account).
     hide_start_times: bool,
+    /// Services whose name or config can't be read, by raw name.
+    unreadable: Vec<String>,
+    /// A barrier every port check meets twice: on arrival and before it answers.
+    port_gate: Option<Arc<Barrier>>,
 }
 
 /// The host's UTC offset in seconds at a time.
@@ -257,10 +263,13 @@ impl MockHost {
                 files,
                 watchers: Vec::new(),
                 next_watcher: 0,
+                watch_retries: 0,
                 changes: Vec::new(),
                 zone,
                 failing_reads: BTreeMap::new(),
                 hide_start_times: false,
+                unreadable: Vec::new(),
+                port_gate: None,
             }),
         })))
     }
@@ -280,6 +289,12 @@ impl MockHost {
             live: None,
             start_behavior: StartBehavior::Normal,
         });
+    }
+
+    /// From now on, every `udp_port_in_use` meets `gate` twice: once when it arrives, and
+    /// again before it reads the host and answers. A test holds a port check in flight with it.
+    pub fn hold_port_checks(&self, gate: Arc<Barrier>) {
+        self.lock().port_gate = Some(gate);
     }
 
     /// From now on, `port` reads as bound by some other process.
@@ -330,11 +345,22 @@ impl MockHost {
         self.lock().hide_start_times = hide;
     }
 
+    /// From now on, `service_listing` reports these services as unreadable.
+    pub fn set_unreadable_services(&self, names: Vec<String>) {
+        self.lock().unreadable = names;
+    }
+
     /// What the next starts of `service` do (unknown services are ignored).
     pub fn set_start_behavior(&self, service: &ServiceId, behavior: StartBehavior) {
         if let Ok(s) = self.lock().service(service) {
             s.start_behavior = behavior;
         }
+    }
+
+    /// How often [`Watch::retry`] was called on this host's watches.
+    #[must_use]
+    pub fn watch_retries(&self) -> usize {
+        self.lock().watch_retries
     }
 
     /// The state, synced to the clock.
@@ -351,6 +377,14 @@ impl HostBackend for MockHost {
 
     fn services(&self) -> Result<Vec<ServiceInfo>, HostError> {
         Ok(self.lock().services.iter().map(Service::info).collect())
+    }
+
+    fn service_listing(&self) -> Result<ServiceListing, HostError> {
+        let state = self.lock();
+        Ok(ServiceListing {
+            services: state.services.iter().map(Service::info).collect(),
+            unreadable: state.unreadable.clone(),
+        })
     }
 
     fn status(&self, service: &ServiceId) -> Result<ServiceStatus, HostError> {
@@ -428,6 +462,11 @@ impl HostBackend for MockHost {
     }
 
     fn udp_port_in_use(&self, port: u16) -> Result<bool, HostError> {
+        let gate = self.lock().port_gate.clone();
+        if let Some(gate) = gate {
+            gate.wait();
+            gate.wait();
+        }
         let state = self.lock();
         let ours = state.services.iter().any(|s| {
             s.game.is_some()
@@ -488,12 +527,22 @@ impl HostBackend for MockHost {
             sink,
         });
         let inner: Weak<Inner> = Arc::downgrade(&self.0);
-        Ok(Watch::new(move || {
-            if let Some(inner) = inner.upgrade() {
-                let mut state = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
-                state.watchers.retain(|w| w.id != id);
-            }
-        }))
+        let retried = Weak::clone(&inner);
+        // The mock loses no directory; a retry is only counted.
+        Ok(Watch::with_retry(
+            move || {
+                if let Some(inner) = inner.upgrade() {
+                    let mut state = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    state.watchers.retain(|w| w.id != id);
+                }
+            },
+            move || {
+                if let Some(inner) = retried.upgrade() {
+                    let mut state = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    state.watch_retries += 1;
+                }
+            },
+        ))
     }
 
     fn utc_offset(&self, at: SystemTime) -> Result<i32, HostError> {

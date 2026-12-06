@@ -18,7 +18,7 @@ use agent_core::control::Current;
 use agent_core::drift::{HostService, drift};
 use agent_core::state::{hc_state, server_state};
 use agent_core::topology::Topology;
-use agent_host::{Clock, EventSink, HostBackend, HostError, HostEvent};
+use agent_host::{Clock, EventSink, HostBackend, HostError, HostEvent, Watch};
 use agent_protocol::{
     A2sInfo, DriftWarning, HcState, InstanceId, InstanceStatus, Push, RunState, ServiceId,
     ServiceRole, ServiceState, ServiceStatus, Snapshot, UnixMillis,
@@ -87,6 +87,14 @@ pub enum DirEvent {
     Removed { dir: WinPath, name: String },
     /// Events may have been lost: re-list every directory.
     Resync,
+}
+
+/// What a burst of host events asks the monitor to re-read.
+enum Reread {
+    /// Everything (events may have been lost).
+    All,
+    /// These services, each once.
+    Some(BTreeSet<ServiceId>),
 }
 
 /// A re-read request, with who to tell once it is in the table.
@@ -247,8 +255,7 @@ where
     monitor.check_drift().await;
     monitor.publish(true);
     let task = tokio::spawn(async move {
-        let _watch = host_watch;
-        monitor.run(settings, events, recheck_rx).await;
+        monitor.run(settings, host_watch, events, recheck_rx).await;
     });
     let handle = MonitorHandle {
         table: table_rx,
@@ -275,6 +282,7 @@ where
     async fn run(
         &mut self,
         settings: Settings,
+        host_watch: Watch,
         mut events: mpsc::UnboundedReceiver<HostEvent>,
         mut recheck: mpsc::UnboundedReceiver<Recheck>,
     ) {
@@ -290,21 +298,18 @@ where
         loop {
             tokio::select! {
                 Some(event) = events.recv() => {
-                    self.forward_dir_event(&event);
-                    match event {
-                        HostEvent::Service(id) => self.refresh(&id).await,
-                        HostEvent::FileCreated { dir, .. } | HostEvent::FileRemoved { dir, .. } => {
-                            let ids: Vec<ServiceId> = self
-                                .svcs
-                                .values()
-                                .filter(|s| s.uses_dir(&dir))
-                                .map(|s| s.id.clone())
-                                .collect();
+                    // What is already queued is handled together: each service is re-read
+                    // once, and a resync re-reads everything once.
+                    let queued = events.len();
+                    let burst = std::iter::once(event)
+                        .chain(std::iter::from_fn(|| events.try_recv().ok()).take(queued));
+                    match self.coalesce(burst) {
+                        Reread::All => self.refresh_all().await,
+                        Reread::Some(ids) => {
                             for id in ids {
                                 self.refresh(&id).await;
                             }
                         }
-                        HostEvent::Resync => self.refresh_all().await,
                     }
                     self.publish(false);
                 }
@@ -328,12 +333,47 @@ where
                     self.publish(false);
                 }
                 _ = safety.tick() => {
+                    // Directories the watch lost are tried again; one that is back brings a
+                    // resync.
+                    host_watch.retry();
                     self.refresh_all().await;
                     self.check_drift().await;
                     self.publish(false);
                 }
             }
         }
+    }
+
+    /// What a burst of host events asks to re-read. Every event is still passed on to
+    /// [`MonitorHandle::dir_events`].
+    fn coalesce(&self, burst: impl IntoIterator<Item = HostEvent>) -> Reread {
+        let mut resync = false;
+        let mut ids = BTreeSet::new();
+        let mut dirs = BTreeMap::new();
+        for event in burst {
+            self.forward_dir_event(&event);
+            match event {
+                HostEvent::Service(id) => {
+                    ids.insert(id);
+                }
+                HostEvent::FileCreated { dir, .. } | HostEvent::FileRemoved { dir, .. } => {
+                    dirs.entry(dir.as_str().to_ascii_lowercase()).or_insert(dir);
+                }
+                HostEvent::Resync => resync = true,
+            }
+        }
+        if resync {
+            return Reread::All;
+        }
+        for dir in dirs.values() {
+            ids.extend(
+                self.svcs
+                    .values()
+                    .filter(|s| s.uses_dir(dir))
+                    .map(|s| s.id.clone()),
+            );
+        }
+        Reread::Some(ids)
     }
 
     /// Passes a directory event on to [`MonitorHandle::dir_events`].

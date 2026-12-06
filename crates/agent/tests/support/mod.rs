@@ -171,6 +171,27 @@ impl Drop for TestServer {
     }
 }
 
+/// The test certificate as a TLS identity. On Windows, native-tls imports the key into a
+/// key container named per process (`native-tls-0` for the first key), and test processes run
+/// in parallel: two that both find the container missing race to create it, and the loser
+/// fails with "Object already exists" (`NTE_EXISTS`). The container exists after that, so a
+/// retry succeeds.
+async fn tls_identity() -> native_tls::Identity {
+    let (crt, key) = (read("localhost.crt"), read("localhost.key"));
+    let mut tries = 0;
+    loop {
+        match native_tls::Identity::from_pkcs8(&crt, &key) {
+            Ok(identity) => return identity,
+            Err(e) if tries < 10 => {
+                tries += 1;
+                eprintln!("importing the test key failed ({e}); retrying");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(e) => panic!("importing the test key: {e}"),
+        }
+    }
+}
+
 impl TestServer {
     /// Starts the server; `script` runs once per accepted connection (with its index).
     pub async fn start<F, Fut>(script: F) -> Self
@@ -183,9 +204,7 @@ impl TestServer {
         // `localhost` resolves to `::1` first on Windows; a refused IPv6 connect there takes
         // longer than the tests' handshake timeout. Listen on both where IPv6 exists.
         let v6 = TcpListener::bind(("::1", port)).await.ok();
-        let identity =
-            native_tls::Identity::from_pkcs8(&read("localhost.crt"), &read("localhost.key"))
-                .unwrap();
+        let identity = tls_identity().await;
         let acceptor =
             tokio_native_tls::TlsAcceptor::from(native_tls::TlsAcceptor::new(identity).unwrap());
         let seen = Arc::new(Mutex::new(Seen::default()));
@@ -282,6 +301,17 @@ pub fn start_agent_with<H: Handler>(
     timings: Timings,
 ) -> RunningAgent {
     let (pushes, _) = broadcast::channel(16);
+    start_agent_on(url, key, Arc::new(handler), timings, pushes)
+}
+
+/// Like [`start_agent_with`], pushing through `pushes` (the handler's own sender).
+pub fn start_agent_on<H: Handler>(
+    url: Url,
+    key: AgentKey,
+    handler: Arc<H>,
+    timings: Timings,
+    pushes: broadcast::Sender<Push>,
+) -> RunningAgent {
     let settings = SessionSettings {
         url,
         site_host: "localhost".to_owned(),
@@ -293,7 +323,7 @@ pub fn start_agent_with<H: Handler>(
     let task = tokio::spawn({
         let pushes = pushes.clone();
         async move {
-            session::run(settings, key, Arc::new(handler), pushes, shutdown).await;
+            session::run(settings, key, handler, pushes, shutdown).await;
         }
     });
     RunningAgent {

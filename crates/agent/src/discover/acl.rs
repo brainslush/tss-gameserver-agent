@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use agent_core::config::{Discovered, DiscoveredService, WinPath};
 use agent_host::sddl::{AgentAce, edit_dacl};
@@ -88,6 +88,19 @@ fn folders(d: &Discovered) -> BTreeMap<String, PathBuf> {
     out
 }
 
+/// The parent of a profiles folder spelled as a [`WinPath`] (`X:\a\b`, single separators);
+/// `None` for a drive root. Split by hand: off Windows, `Path` doesn't split at `\`.
+fn win_parent(dir: &Path) -> Option<PathBuf> {
+    let s = dir.to_str()?;
+    let at = s.rfind('\\')?;
+    if at + 1 == s.len() {
+        return None;
+    }
+    // `X:\a` has the root `X:\` as its parent.
+    let end = if at == 2 { 3 } else { at };
+    Some(PathBuf::from(&s[..end]))
+}
+
 fn kept(plan: &mut Plan, what: &str, aces: Vec<String>) {
     plan.kept.extend(
         aces.into_iter()
@@ -99,7 +112,8 @@ fn kept(plan: &mut Plan, what: &str, aces: Vec<String>) {
 /// `baseline`'s folders that `new` no longer uses.
 ///
 /// # Errors
-/// When a DACL that must be changed can't be read or understood.
+/// When a DACL that must be changed can't be read or understood, or when a missing profiles
+/// folder's parent is missing too (discover creates no ancestors).
 pub(crate) fn plan(
     security: &impl Security,
     sid: &str,
@@ -132,6 +146,25 @@ pub(crate) fn plan(
             .map_err(|e| format!("can't read the permissions of {}: {e}", dir.display()))?
         {
             None => {
+                // Only the profiles folder itself is created, never its ancestors.
+                let parent = win_parent(dir);
+                let parent_exists = match &parent {
+                    Some(parent) => security
+                        .path_dacl(parent)
+                        .map_err(|e| {
+                            format!("can't read the permissions of {}: {e}", parent.display())
+                        })?
+                        .is_some(),
+                    None => false,
+                };
+                if !parent_exists {
+                    return Err(format!(
+                        "{} doesn't exist, so the profiles folder {} can't be created; \
+                         create it or fix the service's -profiles=, then rerun discover",
+                        parent.as_deref().unwrap_or(dir).display(),
+                        dir.display()
+                    ));
+                }
                 dirs.push(Change::CreateDir(dir.clone()));
                 dirs.push(Change::GrantDir(dir.clone(), None));
             }

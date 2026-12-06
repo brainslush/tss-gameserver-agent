@@ -32,6 +32,9 @@ fn host_file(name: &str) -> String {
         .collect()
 }
 
+/// The installing administrator's own SID, when nothing else is set.
+pub const ADMIN_USER: &str = "S-1-5-21-1-2-3-500";
+
 pub const BASE: &str = r"C:\Games\Arma3\A3MasterTSS";
 
 /// The host files inference reads, by lowercased path.
@@ -115,6 +118,7 @@ pub enum Change {
     Path(PathBuf, String),
     Create(PathBuf, Option<String>),
     CreateFile(PathBuf, String),
+    Owner(PathBuf, String),
 }
 
 #[derive(Debug)]
@@ -131,6 +135,8 @@ pub struct FakeSecurity {
     /// owner, and the owner of every path without one set; `BA` when `None`. A user's SID
     /// models an elevated administrator with UAC off.
     pub creator: Option<String>,
+    /// The token's user SID; the creator's (or [`ADMIN_USER`]) when `None`.
+    pub user: Option<String>,
 }
 
 impl Default for FakeSecurity {
@@ -143,6 +149,7 @@ impl Default for FakeSecurity {
             elevated: true,
             fail_after: None,
             creator: None,
+            user: None,
         }
     }
 }
@@ -365,5 +372,22 @@ impl Security for FakeSecurity {
 
     fn is_elevated(&self) -> io::Result<bool> {
         Ok(self.elevated)
+    }
+
+    fn token_user(&self) -> io::Result<String> {
+        Ok(self
+            .user
+            .clone()
+            .or_else(|| self.creator.clone())
+            .unwrap_or_else(|| ADMIN_USER.to_owned()))
+    }
+
+    fn set_path_owner(&self, path: &Path, owner: &str) -> io::Result<()> {
+        if self.effective(path).is_none() {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        }
+        self.record(Change::Owner(path.to_owned(), owner.to_owned()))?;
+        self.set_owner(path, owner);
+        Ok(())
     }
 }

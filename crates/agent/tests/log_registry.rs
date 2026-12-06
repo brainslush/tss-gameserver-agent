@@ -843,15 +843,13 @@ async fn hc_current_answers_while_a_server_file_builds() {
         let (r, k) = (Arc::clone(&s.registry), k.clone());
         async move { r.open(&k).await.map(|o| o.with_index(FileIndex::len)) }
     });
-    // Within INDEXING_WAIT of paused time (the held build keeps it from running on).
-    let mut waited = Duration::ZERO;
-    while !open.is_finished() && waited < INDEXING_WAIT {
-        std::thread::sleep(Duration::from_millis(20));
-        tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_millis(50)).await;
-        waited += Duration::from_millis(50);
-    }
-    let answer = open.await.unwrap();
+    // The held build never finishes, so the open can only answer by its INDEXING_WAIT
+    // running out. That wait is paused time: with every task idle the runtime advances the
+    // clock to it, and the timeout is the bound (no real sleep, no polling).
+    let answer = tokio::time::timeout(INDEXING_WAIT * 2, open)
+        .await
+        .expect("the open did not answer within twice INDEXING_WAIT")
+        .unwrap();
     assert!(matches!(answer, Ok(n) if n > 0), "{answer:?}");
     assert!(matches!(
         state_of(

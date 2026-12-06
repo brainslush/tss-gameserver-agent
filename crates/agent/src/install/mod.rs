@@ -19,7 +19,8 @@ use std::time::Duration;
 use agent_host::sddl::writers_outside;
 use agent_host::service_sid::service_sid;
 use agent_host::{
-    ERROR_SERVICE_MARKED_FOR_DELETE, SERVICE_NAME, ScmState, Security, ServiceSetup, ServiceSpec,
+    ERROR_SERVICE_MARKED_FOR_DELETE, ProcessWait, SERVICE_NAME, ScmState, Security, ServiceSetup,
+    ServiceSpec,
 };
 use agent_protocol::ServiceId;
 
@@ -169,11 +170,12 @@ fn run<S: Security, P: ServiceSetup>(
         .is_some_and(|s| s.state != ScmState::Stopped);
     let was_running = match &installed {
         Some(service) if stopped => {
-            env.setup
+            let waited = env
+                .setup
                 .stop(SERVICE_NAME, STOP_WAIT)
-                .map_err(|e| stop_error(&e))
+                .map_err(|e| stop_error(&e, "install"))
                 .map_err(fail("stop"))?;
-            lines.push(format!("stopped {SERVICE_NAME}"));
+            stopped_lines(&waited, lines);
             matches!(service.state, ScmState::Running | ScmState::StartPending)
         }
         _ => false,
@@ -275,16 +277,29 @@ fn service_error(verb: &str, e: &io::Error) -> String {
     }
 }
 
-fn stop_error(e: &io::Error) -> String {
+/// Why `command` (`install` or `uninstall`) couldn't stop the service. A timeout may come
+/// after Stopped, while the process still exits.
+fn stop_error(e: &io::Error, command: &str) -> String {
     if e.kind() == io::ErrorKind::TimedOut {
         format!(
-            "{SERVICE_NAME} didn't stop within {} s; the binary and the service are unchanged, \
-             rerun install",
+            "{SERVICE_NAME} didn't finish stopping within {} s (the service may be stopped \
+             while its process still exits); nothing else was changed. Rerun {command} once \
+             it has exited.",
             STOP_WAIT.as_secs()
         )
     } else {
         format!("can't stop {SERVICE_NAME}: {e}")
     }
+}
+
+/// The lines for a stop that succeeded, saying so when the old process wasn't waited for.
+fn stopped_lines(waited: &ProcessWait, lines: &mut Vec<String>) {
+    if let ProcessWait::Skipped(e) = waited {
+        lines.push(format!(
+            "can't watch the old process ({e}); waited for Stopped only"
+        ));
+    }
+    lines.push(format!("stopped {SERVICE_NAME}"));
 }
 
 /// Creates the config dir and `logs\` if missing and sets their protected DACLs; creates
@@ -297,17 +312,7 @@ fn config_dir<S: Security, P: ServiceSetup>(
     let dir = env.config_dir;
     let logs = dir.join(LOG_DIR);
     let audit = dir.join(AUDIT_FILE);
-    // A non-admin owner could undo the DACLs set below, so check before changing anything.
-    for path in [dir, logs.as_path(), audit.as_path()] {
-        if let Some(owner) = owner_of(env.security, path)?
-            && !ADMINS.iter().any(|a| a.eq_ignore_ascii_case(&owner))
-        {
-            return Err(format!(
-                "{} is owned by a non-admin; delete it and rerun install",
-                path.display()
-            ));
-        }
-    }
+    owners(env.security, dir, lines)?;
     protected_dir(env.security, dir, &config_dir_dacl(sid), lines)?;
     protected_dir(env.security, &logs, &logs_dacl(sid), lines)?;
     match env
@@ -319,6 +324,78 @@ fn config_dir<S: Security, P: ServiceSetup>(
         Err(e) => return Err(format!("can't create {}: {e}", audit.display())),
     }
     set_dacl(env.security, &audit, &audit_dacl(sid), lines)
+}
+
+/// Checks the owners of the config dir and its top-level entries (`logs\`, the audit file,
+/// `agent.toml`, `discovered.toml`, anything else) before anything is changed: a non-admin
+/// owner could undo the DACLs install sets. Not recursive: the agent's account writes its
+/// own files under `logs\`.
+///
+/// An entry owned by the installing account (an administrator with UAC off writes files
+/// owned by its own SID) is given to Administrators, as everything else here is. That is
+/// safe: install runs only elevated, so that account is an administrator right now, and no
+/// one else can make a file owned by another account's SID without `SeRestorePrivilege`.
+/// Any other non-admin owner refuses.
+fn owners(security: &impl Security, dir: &Path, lines: &mut Vec<String>) -> Result<(), String> {
+    // `logs\` and the audit file by name too: they are checked even when not listed.
+    let mut entries = vec![dir.join(LOG_DIR), dir.join(AUDIT_FILE)];
+    for path in top_level(dir)? {
+        if !entries.contains(&path) {
+            entries.push(path);
+        }
+    }
+    let mut reset = Vec::new();
+    let mut installer = None;
+    let checked = std::iter::once((dir, false)).chain(entries.iter().map(|p| (p.as_path(), true)));
+    for (path, entry) in checked {
+        let Some(owner) = owner_of(security, path)? else {
+            continue;
+        };
+        if ADMINS.iter().any(|a| a.eq_ignore_ascii_case(&owner)) {
+            continue;
+        }
+        if entry {
+            if installer.is_none() {
+                installer = Some(
+                    security
+                        .token_user()
+                        .map_err(|e| format!("can't read the installing account: {e}"))?,
+                );
+            }
+            if installer
+                .as_deref()
+                .is_some_and(|i| i.eq_ignore_ascii_case(&owner))
+            {
+                reset.push(path);
+                continue;
+            }
+        }
+        let shown = path.display();
+        return Err(format!(
+            "{shown} is owned by a non-admin ({owner}); inspect it, then take ownership with \
+             icacls \"{shown}\" /setowner *S-1-5-32-544 or delete it, and rerun install"
+        ));
+    }
+    for path in reset {
+        security
+            .set_path_owner(path, "BA")
+            .map_err(|e| format!("can't set the owner of {}: {e}", path.display()))?;
+        lines.push(format!(
+            "owner of {} set to Administrators (was the installing account)",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// The entries directly in `dir`; none while it doesn't exist.
+fn top_level(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let read = |e: io::Error| format!("can't read {}: {e}", dir.display());
+    match std::fs::read_dir(dir) {
+        Ok(entries) => entries.map(|e| e.map(|e| e.path()).map_err(read)).collect(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(read(e)),
+    }
 }
 
 /// The owner of `path` (as SDDL writes it), or `None` if it doesn't exist.

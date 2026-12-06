@@ -16,7 +16,7 @@ pub use queries::{
     plan_timeline, problems, problems_from_entries, problems_from_groups, to_wire_entry,
 };
 pub use reader::{EntryParser, MAX_RECORD, ResumePoint};
-pub use redact::redact;
+pub use redact::{LineMasker, dangling, redact};
 pub use search::{Block, Matcher, SearchPlan, SearchTurn, plan_blocks, search_blocks};
 pub use source::{ByteSource, MemSource, RAW_LINE_MAX, RawChunk, Updater, read_entries, read_raw};
 

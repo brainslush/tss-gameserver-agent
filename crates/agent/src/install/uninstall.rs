@@ -6,11 +6,11 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use agent_core::config::{DISCOVERED_FILE, Discovered};
+use agent_core::config::{AGENT_FILE, AgentConfig, DISCOVERED_FILE, Discovered};
 use agent_host::service_sid::service_sid;
 use agent_host::{HostBackend, SERVICE_NAME, Security, ServiceSetup};
 
-use super::{Env, InstallError, Report, STOP_WAIT, elevated, fail};
+use super::{Env, InstallError, Report, STOP_WAIT, elevated, fail, stop_error, stopped_lines};
 use crate::discover::acl;
 
 /// The running binary's new name when uninstall runs from the program dir.
@@ -56,11 +56,12 @@ fn run<S: Security, P: ServiceSetup, H: HostBackend>(
         lines.push(format!("would stop service {SERVICE_NAME}"));
         lines.push(format!("would delete service {SERVICE_NAME}"));
     } else {
-        env.setup
+        let waited = env
+            .setup
             .stop(SERVICE_NAME, STOP_WAIT)
-            .map_err(|e| stop_error(&e))
+            .map_err(|e| stop_error(&e, "uninstall"))
             .map_err(fail("stop"))?;
-        lines.push(format!("stopped {SERVICE_NAME}"));
+        stopped_lines(&waited, lines);
         env.setup
             .delete(SERVICE_NAME)
             .map_err(|e| format!("can't delete service {SERVICE_NAME}: {e}"))
@@ -80,17 +81,6 @@ fn run<S: Security, P: ServiceSetup, H: HostBackend>(
             env.config_dir.display()
         ));
         Ok(())
-    }
-}
-
-fn stop_error(e: &io::Error) -> String {
-    if e.kind() == io::ErrorKind::TimedOut {
-        format!(
-            "{SERVICE_NAME} didn't stop within {} s; nothing was deleted, rerun uninstall",
-            STOP_WAIT.as_secs()
-        )
-    } else {
-        format!("can't stop {SERVICE_NAME}: {e}")
     }
 }
 
@@ -197,8 +187,10 @@ fn read_baseline(file: &Path) -> Baseline {
 }
 
 /// Revokes every grant of the agent's account, then deletes the config dir if all were
-/// revoked. On a failure, or when `discovered.toml` is there but can't be read, prints
+/// revoked. On a failure, when `discovered.toml` is there but can't be read, or when a
+/// service the agent could have been granted on can't be read (see [`blocking`]), prints
 /// what wasn't applied and keeps the config dir, so `discovered.toml` is there for a rerun.
+/// A dry run prints the same and fails the same way, changing nothing.
 fn revoke_and_delete<S: Security, P: ServiceSetup, H: HostBackend>(
     env: &Env<'_, S, P>,
     host: &H,
@@ -208,45 +200,46 @@ fn revoke_and_delete<S: Security, P: ServiceSetup, H: HostBackend>(
     let none = || Discovered::new(String::new(), BTreeMap::new());
     let file = env.config_dir.join(DISCOVERED_FILE);
     // Service grants are found by scanning in every case.
-    let (baseline, unreadable) = match read_baseline(&file) {
-        Baseline::Read(d) => (d, false),
-        Baseline::Missing => {
-            lines.push(format!(
-                "discovered.toml missing: folder permissions not checked; find leftover \
-                 folder grants with `icacls <dir> /findsid \"{ACCOUNT}\" /t`"
-            ));
-            (none(), false)
-        }
-        Baseline::Unreadable(e) => {
-            lines.push(format!(
-                "{} can't be read ({e}): folder permissions not checked",
-                file.display()
-            ));
-            (none(), true)
-        }
-    };
-    let services = host
-        .services()
+    let (baseline, unreadable) = load_baseline(&file, lines);
+    let listing = host
+        .service_listing()
         .map_err(|e| format!("can't list the services: {e}"))
         .map_err(fail("revoke"))?;
     let sid = service_sid(SERVICE_NAME);
-    let plan =
-        acl::plan(env.security, &sid, &none(), &baseline, &services).map_err(fail("revoke"))?;
+    let plan = acl::plan(env.security, &sid, &none(), &baseline, &listing.services)
+        .map_err(fail("revoke"))?;
     lines.extend(plan.kept.iter().cloned());
-    if !plan.unreadable.is_empty() {
-        lines.push(format!(
-            "skip {} services whose permissions can't be read (not revoked): {}",
-            plan.unreadable.len(),
-            plan.unreadable.join(", ")
-        ));
+    let blocking = blocking(
+        env.config_dir,
+        &baseline,
+        listing.unreadable.iter().chain(&plan.unreadable),
+        lines,
+    );
+    // Every unreadable service is printed: those that block the purge one by one, the
+    // others as skipped.
+    for name in &blocking {
+        lines.push(format!("can't read {name} (not revoked; blocks the purge)"));
     }
+    skipped(
+        lines,
+        "whose name or config can't be read (not checked)",
+        &listing.unreadable,
+        &blocking,
+    );
+    skipped(
+        lines,
+        "whose permissions can't be read (not revoked)",
+        &plan.unreadable,
+        &blocking,
+    );
     let config_dir = env.config_dir.display();
-    let kept_unreadable = format!("delete {config_dir} (kept: discovered.toml couldn't be read)");
+    let keep = keep_reasons(env.config_dir, &file, unreadable, &blocking);
     if dry_run {
         lines.extend(plan.changes.iter().map(|c| format!("would {}", c.line())));
-        if unreadable {
-            lines.push(format!("would not {kept_unreadable}"));
-        } else if env.config_dir.exists() {
+        if !keep.is_empty() {
+            return Err(kept(keep, lines, "would not "));
+        }
+        if env.config_dir.exists() {
             lines.push(format!("would delete {config_dir}"));
         }
         return Ok(());
@@ -271,16 +264,8 @@ fn revoke_and_delete<S: Security, P: ServiceSetup, H: HostBackend>(
         }
         lines.push(change.line());
     }
-    if unreadable {
-        lines.push(format!("not applied: {kept_unreadable}"));
-        return Err(InstallError::Step {
-            step: "revoke",
-            message: format!(
-                "{} can't be read, so the folder grants it lists weren't revoked; fix it \
-                 and rerun uninstall --purge",
-                file.display()
-            ),
-        });
+    if !keep.is_empty() {
+        return Err(kept(keep, lines, "not applied: "));
     }
     match std::fs::remove_dir_all(env.config_dir) {
         Ok(()) => lines.push(format!("deleted {config_dir}")),
@@ -295,4 +280,140 @@ fn revoke_and_delete<S: Security, P: ServiceSetup, H: HostBackend>(
         }
     }
     Ok(())
+}
+
+/// Prints `names` not in `blocking` as skipped services `what`.
+fn skipped(lines: &mut Vec<String>, what: &str, names: &[String], blocking: &[String]) {
+    let names: Vec<&str> = names
+        .iter()
+        .filter(|n| !blocking.contains(n))
+        .map(String::as_str)
+        .collect();
+    if !names.is_empty() {
+        lines.push(format!(
+            "skip {} services {what}: {}",
+            names.len(),
+            names.join(", ")
+        ));
+    }
+}
+
+/// `discovered.toml` (or none), and whether it is there but unreadable. Prints why when it
+/// isn't read.
+fn load_baseline(file: &Path, lines: &mut Vec<String>) -> (Discovered, bool) {
+    let none = || Discovered::new(String::new(), BTreeMap::new());
+    match read_baseline(file) {
+        Baseline::Read(d) => (d, false),
+        Baseline::Missing => {
+            lines.push(format!(
+                "discovered.toml missing: folder permissions not checked; find leftover \
+                 folder grants with `icacls <dir> /findsid \"{ACCOUNT}\" /t`"
+            ));
+            (none(), false)
+        }
+        Baseline::Unreadable(e) => {
+            lines.push(format!(
+                "{} can't be read ({e}): folder permissions not checked",
+                file.display()
+            ));
+            (none(), true)
+        }
+    }
+}
+
+/// Why the config dir must be kept, one entry per reason: the line's text and the error's
+/// message. `baseline_unreadable` says `file` (`discovered.toml`) couldn't be read;
+/// `blocking` are the unreadable services the agent could have been granted on.
+fn keep_reasons(
+    config_dir: &Path,
+    file: &Path,
+    baseline_unreadable: bool,
+    blocking: &[String],
+) -> Vec<(String, String)> {
+    let config_dir = config_dir.display();
+    let mut keep = Vec::new();
+    if baseline_unreadable {
+        keep.push((
+            format!("delete {config_dir} (kept: discovered.toml couldn't be read)"),
+            format!(
+                "{} can't be read, so the folder grants it lists weren't revoked; fix it \
+                 and rerun uninstall --purge",
+                file.display()
+            ),
+        ));
+    }
+    if !blocking.is_empty() {
+        let names = blocking.join(", ");
+        keep.push((
+            format!("delete {config_dir} (kept: {names} couldn't be read)"),
+            format!(
+                "{names} can't be read, so the agent's permissions on them weren't checked; \
+                 fix them and rerun uninstall --purge"
+            ),
+        ));
+    }
+    keep
+}
+
+/// Prints each reason's line after `prefix`; the error joins their messages.
+fn kept(keep: Vec<(String, String)>, lines: &mut Vec<String>, prefix: &str) -> InstallError {
+    let mut messages = Vec::new();
+    for (line, message) in keep {
+        lines.push(format!("{prefix}{line}"));
+        messages.push(message);
+    }
+    InstallError::Step {
+        step: "revoke",
+        message: messages.join("; "),
+    }
+}
+
+/// The unreadable services (`names`) that block the purge: those the agent could have been
+/// granted on, because `discovered.toml` names them or `agent.toml`'s allowlist permits
+/// them. Without a readable `agent.toml`, only `discovered.toml` counts, and a notice says so.
+fn blocking<'a>(
+    config_dir: &Path,
+    baseline: &Discovered,
+    names: impl Iterator<Item = &'a String>,
+    lines: &mut Vec<String>,
+) -> Vec<String> {
+    let names: Vec<&String> = names
+        .filter(|n| !n.eq_ignore_ascii_case(SERVICE_NAME))
+        .collect();
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let only = "only the services discovered.toml names block the purge when they can't be read";
+    let file = config_dir.join(AGENT_FILE);
+    let unreadable =
+        |e: &dyn std::fmt::Display| format!("{} can't be read ({e}): {only}", file.display());
+    let agent = match std::fs::read_to_string(&file) {
+        Ok(text) => {
+            let agent = AgentConfig::parse(&text).ok();
+            if agent.is_none() {
+                // The parser's message quotes the file; name no contents.
+                lines.push(unreadable(&"not a valid agent.toml"));
+            }
+            agent
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            lines.push(format!("{AGENT_FILE} missing: {only}"));
+            None
+        }
+        Err(e) => {
+            lines.push(unreadable(&e));
+            None
+        }
+    };
+    names
+        .into_iter()
+        .filter(|name| {
+            baseline
+                .services()
+                .keys()
+                .any(|s| s.as_str().eq_ignore_ascii_case(name))
+                || agent.as_ref().is_some_and(|a| a.allowlist().permits(name))
+        })
+        .cloned()
+        .collect()
 }

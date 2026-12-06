@@ -3,6 +3,7 @@
 
 use std::ops::Range;
 
+use super::redact::LineMasker;
 use crate::time::LocalSecs;
 
 /// The longest entry text kept, in bytes; the entry's `range` still covers all of it.
@@ -20,6 +21,10 @@ pub struct Entry {
     pub text: String,
     /// `text` was cut at [`MAX_TEXT`].
     pub truncated: bool,
+    /// What the lines before the entry left for its first line
+    /// ([`LineMasker`](super::redact::LineMasker)): clean unless a password value may start
+    /// it, which is then masked whole.
+    pub masker: LineMasker,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

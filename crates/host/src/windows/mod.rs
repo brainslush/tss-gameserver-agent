@@ -20,13 +20,14 @@ use std::time::SystemTime;
 use agent_core::config::WinPath;
 use agent_protocol::ServiceId;
 
+pub use ffi::ProcessExit;
 pub use security::WindowsSecurity;
 pub use setup::WindowsSetup;
 
 use crate::a2s::{self, QueryError, StdUdp};
 use crate::{
-    A2sInfo, DirEntry, EventSink, GameProcess, HostBackend, HostError, ServiceInfo, ServiceStatus,
-    Watch,
+    A2sInfo, DirEntry, EventSink, GameProcess, HostBackend, HostError, ServiceInfo, ServiceListing,
+    ServiceStatus, Watch,
 };
 
 /// The host backend on Windows. Holds no handles.
@@ -44,7 +45,11 @@ impl HostBackend for WindowsHost {
     type File = File;
 
     fn services(&self) -> Result<Vec<ServiceInfo>, HostError> {
-        scm::services()
+        Ok(scm::service_listing()?.services)
+    }
+
+    fn service_listing(&self) -> Result<ServiceListing, HostError> {
+        scm::service_listing()
     }
 
     fn status(&self, service: &ServiceId) -> Result<ServiceStatus, HostError> {

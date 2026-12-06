@@ -13,6 +13,9 @@ expression: "parse(&fixture(name), anchor)"
         kind: Line,
         text: "Game Port: 2330, Steam Query Port: 2331",
         truncated: false,
+        masker: LineMasker {
+            states: 1,
+        },
     },
     Entry {
         range: 50..83,
@@ -24,6 +27,9 @@ expression: "parse(&fixture(name), anchor)"
         kind: Line,
         text: "Host identity created.",
         truncated: false,
+        masker: LineMasker {
+            states: 1,
+        },
     },
     Entry {
         range: 83..247,
@@ -35,6 +41,9 @@ expression: "parse(&fixture(name), anchor)"
         kind: Line,
         text: "Server load: FPS 19, memory used: 1619 MB, out: 0 Kbps, in: 0 Kbps, NG:0, G:0, BE-NG:0, BE-G:0, RQ:0, Players: 0 (L:0, R:0, B:0, G:0, D:0), JIP (T:0 Q:0)",
         truncated: false,
+        masker: LineMasker {
+            states: 1,
+        },
     },
     Entry {
         range: 247..289,
@@ -46,6 +55,9 @@ expression: "parse(&fixture(name), anchor)"
         kind: Line,
         text: "Player1 uses modified data file",
         truncated: false,
+        masker: LineMasker {
+            states: 1,
+        },
     },
     Entry {
         range: 289..326,
@@ -57,6 +69,9 @@ expression: "parse(&fixture(name), anchor)"
         kind: Line,
         text: "Player Player1 connecting.",
         truncated: false,
+        masker: LineMasker {
+            states: 1,
+        },
     },
     Entry {
         range: 326..385,
@@ -68,6 +83,9 @@ expression: "parse(&fixture(name), anchor)"
         kind: Line,
         text: "Player Player1 connected (id=76561190000000001).",
         truncated: false,
+        masker: LineMasker {
+            states: 1,
+        },
     },
     Entry {
         range: 385..482,
@@ -79,6 +97,9 @@ expression: "parse(&fixture(name), anchor)"
         kind: Line,
         text: "Admin logged in, player: Player1, playerUID: 76561190000000001, IP: 203.0.113.10:2304.",
         truncated: false,
+        masker: LineMasker {
+            states: 1,
+        },
     },
     Entry {
         range: 482..565,
@@ -90,6 +111,9 @@ expression: "parse(&fixture(name), anchor)"
         kind: Line,
         text: "Mission [TSS]_Co08_Contract_Golden_Snatch_v03.tem_anizay read from bank.",
         truncated: false,
+        masker: LineMasker {
+            states: 1,
+        },
     },
     Entry {
         range: 565..648,
@@ -101,6 +125,9 @@ expression: "parse(&fixture(name), anchor)"
         kind: Line,
         text: "Mission [TSS]_Co08_Contract_Golden_Snatch_v03.tem_anizay read from bank.",
         truncated: false,
+        masker: LineMasker {
+            states: 1,
+        },
     },
     Entry {
         range: 648..692,
@@ -112,6 +139,9 @@ expression: "parse(&fixture(name), anchor)"
         kind: Line,
         text: "Player headlessclient connecting.",
         truncated: false,
+        masker: LineMasker {
+            states: 1,
+        },
     },
     Entry {
         range: 692..747,
@@ -123,6 +153,9 @@ expression: "parse(&fixture(name), anchor)"
         kind: Line,
         text: "Player headlessclient connected (id=HC9920).",
         truncated: false,
+        masker: LineMasker {
+            states: 1,
+        },
     },
     Entry {
         range: 747..773,
@@ -134,6 +167,9 @@ expression: "parse(&fixture(name), anchor)"
         kind: Line,
         text: "Roles assigned.",
         truncated: false,
+        masker: LineMasker {
+            states: 1,
+        },
     },
     Entry {
         range: 773..803,
@@ -145,6 +181,9 @@ expression: "parse(&fixture(name), anchor)"
         kind: Line,
         text: "Reading mission ...",
         truncated: false,
+        masker: LineMasker {
+            states: 1,
+        },
     },
     Entry {
         range: 803..827,
@@ -156,6 +195,9 @@ expression: "parse(&fixture(name), anchor)"
         kind: Line,
         text: "Mission read.",
         truncated: false,
+        masker: LineMasker {
+            states: 1,
+        },
     },
     Entry {
         range: 827..851,
@@ -167,6 +209,9 @@ expression: "parse(&fixture(name), anchor)"
         kind: Line,
         text: "Game started.",
         truncated: false,
+        masker: LineMasker {
+            states: 1,
+        },
     },
     Entry {
         range: 851..1126,
@@ -178,5 +223,8 @@ expression: "parse(&fixture(name), anchor)"
         kind: Line,
         text: "Game finished.\nclass Session\n\n{\n\n\tmission=\"[TSS]_Co08_Contract_Golden_Snatch_v03\";\n\n\tisland=\"tem_anizay\";\n\n\tgameType=\"COOP\";\n\n\tduration=6023.6245;\n\n\tclass Player1\n\n\t{\n\n\t\tname=\"Player1\";\n\n\t\tkillsInfantry=24;\n\n\t\tkillsSoft=0;\n\n\t\tkillsArmor=0;\n",
         truncated: false,
+        masker: LineMasker {
+            states: 1,
+        },
     },
 ]

@@ -78,7 +78,7 @@ impl std::error::Error for DiscoverError {}
 
 /// Discovers the allowlisted FireDaemon services, grants the agent's account exactly what
 /// they need (taking back the rest) and writes `discovered.toml`, all or nothing. With
-/// `dry_run`, prints the same lines prefixed `would ` and changes nothing.
+/// `dry_run`, prints the same lines, the changes prefixed `would `, and changes nothing.
 #[must_use]
 pub fn run<H: HostBackend, S: Security, F: FireDaemon>(
     env: &Env<'_, H, S, F>,
@@ -94,7 +94,6 @@ fn discover<H: HostBackend, S: Security, F: FireDaemon>(
     dry_run: bool,
     lines: &mut Vec<String>,
 ) -> Result<(), DiscoverError> {
-    let would = if dry_run { "would " } else { "" };
     match env.security.is_elevated() {
         Ok(true) => {}
         Ok(false) => {
@@ -112,16 +111,24 @@ fn discover<H: HostBackend, S: Security, F: FireDaemon>(
         }
         Err(e) => return Err(baseline_error(&old_file, &e)),
     };
-    let services = env
+    let listing = env
         .host
-        .services()
+        .service_listing()
         .map_err(|e| DiscoverError::Host(format!("can't list the services: {e}")))?;
-    let found = export_all(env, &agent, &services, would, lines)?;
+    if !listing.unreadable.is_empty() {
+        lines.push(format!(
+            "skip {} services whose name or config can't be read: {}",
+            listing.unreadable.len(),
+            listing.unreadable.join(", ")
+        ));
+    }
+    let services = listing.services;
+    let found = export_all(env, &agent, &services, lines)?;
     let new = Discovered::new(agent_core::time::iso_utc_ms(env.now), found);
     let text = new.to_toml();
     Config::parse(agent.text(), Some(&text)).map_err(DiscoverError::NewFileRejected)?;
     for warning in group_discovered(&new, agent.instances()).warnings {
-        lines.push(format!("{would}warn: {warning}"));
+        lines.push(format!("warn: {warning}"));
     }
     let sid = service_sid(SERVICE_NAME);
     let plan =
@@ -132,10 +139,10 @@ fn discover<H: HostBackend, S: Security, F: FireDaemon>(
             .into_iter()
             .map(|l| format!("{prefix}{l}")),
     );
-    lines.extend(plan.kept.iter().map(|l| format!("{would}{l}")));
+    lines.extend(plan.kept.iter().cloned());
     if !plan.unreadable.is_empty() {
         lines.push(format!(
-            "{would}skip checking {} services whose permissions can't be read: {}",
+            "skip checking {} services whose permissions can't be read: {}",
             plan.unreadable.len(),
             plan.unreadable.join(", ")
         ));
@@ -181,7 +188,6 @@ fn export_all<H: HostBackend, S: Security, F: FireDaemon>(
     env: &Env<'_, H, S, F>,
     agent: &AgentConfig,
     services: &[agent_host::ServiceInfo],
-    would: &str,
     lines: &mut Vec<String>,
 ) -> Result<BTreeMap<agent_protocol::ServiceId, DiscoveredService>, DiscoverError> {
     let mut candidates = Vec::new();
@@ -192,7 +198,7 @@ fn export_all<H: HostBackend, S: Security, F: FireDaemon>(
         match firedaemon_exe(&info.path_name) {
             Some(exe) => candidates.push((info.name.clone(), exe)),
             None => lines.push(format!(
-                "{would}skip {}: not a FireDaemon service",
+                "skip {}: not a FireDaemon service",
                 info.name.as_str()
             )),
         }

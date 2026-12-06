@@ -307,12 +307,21 @@ where
     let Started {
         handler,
         pushes,
+        audit,
         tasks,
     } = started.map_err(RunError::Start)?;
-    tokio::select! {
+    let served = tokio::select! {
         () = session::run(settings, key, handler, pushes, shutdown) => Ok(()),
         died = tasks.died() => Err(RunError::TaskDied(died)),
+    };
+    // Write what is queued before the runtime goes away; off the async workers.
+    if tokio::task::spawn_blocking(move || audit.close())
+        .await
+        .is_err()
+    {
+        tracing::error!("closing the audit file failed");
     }
+    served
 }
 
 fn config_dir(given: Option<PathBuf>) -> Result<PathBuf, String> {

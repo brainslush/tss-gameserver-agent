@@ -4,9 +4,17 @@
 //! which are bare LF, so in a CRLF file a bare LF is a soft break inside the record and never
 //! starts an entry. The first line end decides: a file whose first LF has no CR before it is
 //! an LF file, where every LF ends a record.
+//!
+//! Redaction goes by **lines**, text between LF bytes, so a record with soft breaks is
+//! several lines, masked by one [`LineMasker`] across records and entries alike: a line after
+//! a [`dangling`](super::redact::dangling) one is masked whole, and so is every line the
+//! record-level redaction hid. Records are classified on their raw text, so masking never
+//! changes an entry's range or kind.
+
+use std::borrow::Cow;
 
 use super::entry::{Entry, EntryKind, MAX_TEXT, ScriptError};
-use super::redact::redact;
+use super::redact::{LineMasker, redact};
 use crate::rpt::{LineClock, Stamp, split_stamp};
 use crate::time::LocalSecs;
 
@@ -32,10 +40,11 @@ struct Open {
     kind: EntryKind,
     text: String,
     truncated: bool,
+    masker: LineMasker,
 }
 
 impl Open {
-    fn new(start: u64, at: Option<LocalSecs>, kind: EntryKind) -> Self {
+    fn new(start: u64, at: Option<LocalSecs>, kind: EntryKind, masker: LineMasker) -> Self {
         Self {
             start,
             end: start,
@@ -43,12 +52,13 @@ impl Open {
             kind,
             text: String::new(),
             truncated: false,
+            masker,
         }
     }
 
-    /// Appends one record's text (already without its stamp) on a new line, up to
+    /// Appends one record's masked text (already without its stamp) on a new line, up to
     /// [`MAX_TEXT`].
-    fn push(&mut self, end: u64, text: &str, first: bool) {
+    fn push(&mut self, end: u64, masked: &str, first: bool) {
         self.end = end;
         if self.truncated {
             return;
@@ -56,7 +66,7 @@ impl Open {
         if !first {
             self.text.push('\n');
         }
-        self.text.push_str(&redact(text));
+        self.text.push_str(masked);
         self.truncated = cap(&mut self.text);
     }
 
@@ -67,6 +77,7 @@ impl Open {
             kind: self.kind,
             text: self.text,
             truncated: self.truncated,
+            masker: self.masker,
         }
     }
 }
@@ -80,6 +91,8 @@ pub struct ResumePoint {
     /// The entry's time: it dates the short timestamps that follow.
     pub at: Option<LocalSecs>,
     pub crlf: bool,
+    /// What the lines before the entry left: the parse starts masking with it.
+    pub masker: LineMasker,
 }
 
 /// Turns the bytes of a log file into entries, in any number of [`feed`](Self::feed) calls:
@@ -105,6 +118,8 @@ pub struct EntryParser {
     open: Option<Open>,
     /// The parts the open script-error block has taken, when one is open.
     block: Option<Part>,
+    /// Masks line by line; its state is whether the last line read was dangling.
+    masker: LineMasker,
 }
 
 /// The parts of a script-error block, in the order Arma writes them.
@@ -179,6 +194,7 @@ impl EntryParser {
             clock: None,
             open: None,
             block: None,
+            masker: LineMasker::new(false),
         }
     }
 
@@ -200,6 +216,7 @@ impl EntryParser {
             clock: point.at.map(LineClock::new),
             open: None,
             block: None,
+            masker: point.masker,
         }
     }
 
@@ -216,6 +233,7 @@ impl EntryParser {
             },
             // Arma's logs are CRLF; a parser that hasn't seen a line end yet assumes it.
             crlf: self.crlf.unwrap_or(true),
+            masker: entry.masker,
         }
     }
 
@@ -313,8 +331,22 @@ impl EntryParser {
         self.raw = raw;
     }
 
+    /// One record's `text` masked line by line, carrying the masker's state, and the record
+    /// ended; borrowed when unchanged.
+    fn mask<'a>(&mut self, text: &'a str) -> Cow<'a, str> {
+        if text.contains('\n') {
+            Cow::Owned(self.masker.text(text))
+        } else {
+            let masked = self.masker.line(text);
+            self.masker.end_record();
+            masked
+        }
+    }
+
     /// Adds one record to the entries.
     fn take(&mut self, record: &Record, out: &mut Vec<Entry>) {
+        // What the record's first line is masked with, before masking moves on.
+        let start_state = self.masker;
         let (stamp, rest) = split_stamp(record.text);
         let Some(stamp) = stamp else {
             // A continuation, or a header line.
@@ -326,13 +358,16 @@ impl EntryParser {
             } else {
                 EntryKind::Line
             };
+            let masked = self.mask(record.text);
             let open = self
                 .open
-                .get_or_insert_with(|| Open::new(record.start, None, kind));
+                .get_or_insert_with(|| Open::new(record.start, None, kind, start_state));
             let first = open.end == open.start;
-            open.push(record.end, record.text, first);
+            open.push(record.end, &masked, first);
             return;
         };
+        // Classified on the raw text; everything kept is built from the masked text.
+        let masked = self.mask(rest);
         self.in_header = false;
         let at = self.time(stamp);
         let part = part(rest);
@@ -342,20 +377,20 @@ impl EntryParser {
             && let EntryKind::ScriptError(error) = &mut open.kind
         {
             match next {
-                Part::Position => error.position = Some(quoted(rest)),
+                Part::Position => error.position = Some(quoted(&masked)),
                 Part::Message => {
-                    let message = rest.strip_prefix("  Error ").unwrap_or_default();
+                    let message = masked.strip_prefix("  Error ").unwrap_or_default();
                     error.message = field(message.trim_end());
                 }
                 Part::File => {
-                    if let Some((path, line)) = file_line(rest) {
-                        error.file = Some(field(path));
-                        error.line = Some(line);
-                    }
+                    // A record masked whole keeps no path and no line.
+                    let file = file_line(&masked);
+                    error.file = Some(file.map_or_else(|| "***".to_owned(), |(p, _)| field(p)));
+                    error.line = file.map(|(_, line)| line);
                 }
                 Part::Expression => {}
             }
-            open.push(record.end, rest, false);
+            open.push(record.end, &masked, false);
             self.block = Some(next);
             return;
         }
@@ -363,7 +398,7 @@ impl EntryParser {
         let kind = if part == Some(Part::Expression) {
             self.block = Some(Part::Expression);
             EntryKind::ScriptError(ScriptError {
-                expression: quoted(rest),
+                expression: quoted(&masked),
                 position: None,
                 message: String::new(),
                 file: None,
@@ -373,8 +408,8 @@ impl EntryParser {
             self.block = None;
             EntryKind::Line
         };
-        let mut open = Open::new(record.start, at, kind);
-        open.push(record.end, rest, true);
+        let mut open = Open::new(record.start, at, kind, start_state);
+        open.push(record.end, &masked, true);
         self.open = Some(open);
     }
 

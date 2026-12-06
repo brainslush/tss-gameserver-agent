@@ -72,6 +72,38 @@ fn folder_grant_is_inherited_by_new_files() {
     );
 }
 
+/// The ACEs of an SDDL DACL that were inherited (`ID` flag).
+fn inherited(dacl: &str) -> Vec<String> {
+    dacl.split('(')
+        .skip(1)
+        .filter_map(|ace| ace.strip_suffix(')'))
+        .filter(|ace| {
+            ace.split(';')
+                .nth(1)
+                .is_some_and(|flags| flags.contains("ID"))
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn created_dir_keeps_inherited_aces_after_a_grant() {
+    let parent = tempfile::tempdir().unwrap();
+    let p = parent.path().join("profiles");
+    WindowsSecurity.create_dir(&p, None).unwrap();
+    let before = WindowsSecurity.path_dacl(&p).unwrap().unwrap();
+    let from_parent = inherited(&before);
+    assert!(!from_parent.is_empty(), "{before}");
+    let edit = edit_dacl(&before, &sid(), Some(AgentAce::Folder)).unwrap();
+    WindowsSecurity
+        .set_path_dacl(&p, &edit.dacl.unwrap())
+        .unwrap();
+    let after = WindowsSecurity.path_dacl(&p).unwrap().unwrap();
+    assert!(!after.starts_with("D:P"), "{after}");
+    assert_eq!(inherited(&after), from_parent, "{before} -> {after}");
+    assert!(after.contains(&sid()), "{after}");
+}
+
 #[test]
 fn missing_path_is_none() {
     let parent = tempfile::tempdir().unwrap();
@@ -164,4 +196,30 @@ fn service_grant_round_trips() {
     WindowsSecurity.set_service_dacl(&id, &revoke).unwrap();
     let after = WindowsSecurity.service_dacl(&id).unwrap();
     assert!(!after.contains(&sid()), "{after}");
+}
+
+#[test]
+#[ignore = "needs admin; CI runs it"]
+fn discover_rerun_leaves_service_dacl_identical() {
+    let name = format!("tss agent rerun test {}", std::process::id());
+    let _installed = Installed::new(&name);
+    let id = ServiceId::try_from(name.as_str()).unwrap();
+    let before = WindowsSecurity.service_dacl(&id).unwrap();
+    let grant = edit_dacl(&before, &sid(), Some(AgentAce::Service))
+        .unwrap()
+        .dacl
+        .unwrap();
+    WindowsSecurity.set_service_dacl(&id, &grant).unwrap();
+    let first = WindowsSecurity.service_dacl(&id).unwrap();
+    // A rerun plans no change, and applying the same grant again changes nothing either.
+    assert_eq!(
+        edit_dacl(&first, &sid(), Some(AgentAce::Service))
+            .unwrap()
+            .dacl,
+        None,
+        "{first}"
+    );
+    WindowsSecurity.set_service_dacl(&id, &grant).unwrap();
+    let second = WindowsSecurity.service_dacl(&id).unwrap();
+    assert_eq!(second, first);
 }

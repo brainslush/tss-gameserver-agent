@@ -9,7 +9,7 @@ mod strategies;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use agent_core::logs::{Entry, EntryKind, EntryParser};
+use agent_core::logs::{Entry, EntryKind, EntryParser, LineMasker};
 use agent_core::patterns::{
     BUCKET_SECS, DrainParams, FileIndex, GroupStats, Grouper, Located, NoiseRule, PatternsConfig,
     SAMPLE_BYTES, SAMPLES, Widened, looks_like_error,
@@ -644,6 +644,7 @@ fn checkpoints_every_1024() {
             Some(Located::Dense {
                 offset: e[usize::try_from(i).unwrap()].range.start,
                 at: e[usize::try_from(i).unwrap()].at,
+                masker: LineMasker::default(),
             })
         );
     }
