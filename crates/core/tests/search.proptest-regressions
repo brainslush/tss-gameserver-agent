@@ -1,0 +1,24 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 5e8bf310c4f8de2f5740baa27ae046eb349936f65ce93d2a0e3ec9fff797d01c # shrinks to bytes = [255], query = SearchQuery { pattern: "�", regex: true }, sparse = false
+cc ea61b84d328b9b79acfb94d08d172c3fdf0b5964ed2c3a3e2d097c1841aa47cd # shrinks to bytes = [32, 48, 58, 48, 48, 58, 48, 48, 32, 45, 112, 97, 115, 115, 119, 111, 114, 100, 61, 115, 51, 32, 107, 13, 10, 32, 48, 58, 48, 48, 58, 48, 49, 32, 65, 98, 32, 111, 110, 101, 13, 10], query = SearchQuery { pattern: "\\*\\*\\*", regex: true }, sparse = false
+cc 421debda41f34d0bdc16d9991d954b5e2f4b8004e257675f146f3f638b1cea00 # shrinks to bytes = [45, 112, 97, 115, 115, 119, 111, 114, 100, 61, 120], query = SearchQuery { pattern: "\\*\\*\\*", regex: true }, sparse = false
+cc 18c333204059f6b6b68e05391069ea95a74dfcf85fd5269b263f728f78c5dc61 # shrinks to bytes = [65, 98, 32, 107], query = SearchQuery { pattern: "[ab]", regex: true }, sparse = false
+cc 459accf4c2eba87be2f92672f2e0f52f99cd93a16f5261fc28286e4bc4727259 # shrinks to bytes = [255], query = SearchQuery { pattern: "�", regex: true }, sparse = false
+cc 3178c71149d8ee90a5045ceda0080afb7907003c86a4d3337c4f4fe4706b1b9d # shrinks to bytes = [255], query = SearchQuery { pattern: "�", regex: true }, sparse = false
+cc 4d7fcb54aa8a40ae7d87ed916f890b1fa67115153fcd70aba36716884c9df2d2 # shrinks to bytes = [32, 48, 58, 48, 48, 58, 48, 48, 32, 65, 98, 32, 111, 110, 101, 13, 10, 32, 48, 58, 48, 48, 58, 48, 49, 32, 112, 97, 115, 115, 119, 111, 114, 100, 32, 61, 32, 34, 97, 98, 34, 59, 13, 10, 32, 48, 58, 48, 48, 58, 48, 50, 32, 65, 98, 32, 111, 110, 101, 13, 10], query = SearchQuery { pattern: "\\*\\*\\*", regex: true }, sparse = false
+cc fef1657263804ffb841672bbb54c3428e7f5f0ca3dae29c6988c6d9a6cbdb9af # shrinks to bytes = [32, 48, 58, 48, 48, 58, 48, 48, 32, 65, 98, 32, 111, 110, 101, 13, 10, 32, 48, 58, 48, 48, 58, 48, 49, 32, 65, 66, 32, 117, 112, 112, 101, 114, 13, 10], query = SearchQuery { pattern: "(?i)ab", regex: true }, sparse = false
+cc 19e147dae862d08bd001965f7ba45fc3f1ebffa1ab926b4f658d4cbd9dcf5fd6 # shrinks to bytes = [255], query = SearchQuery { pattern: "�", regex: true }, sparse = false
+cc 6ebbf7c29acb25f0a715d9527e4110a8d1f0b98b8e02941294e35bdbe599cea6 # shrinks to bytes = [45, 112, 97, 115, 115, 119, 111, 114, 100, 61, 97, 98], query = SearchQuery { pattern: "***", regex: false }, sparse = false
+cc e6401befdd53d7b59398eb71bc226c1570be063667592f4c33a546147ac02897 # shrinks to bytes = [32, 48, 58, 48, 48, 58, 48, 48, 32, 65, 98, 32, 111, 110, 101, 13, 10, 32, 48, 58, 48, 48, 58, 48, 49, 32, 112, 97, 115, 115, 119, 111, 114, 100, 32, 61, 32, 34, 97, 98, 34, 59, 13, 10], query = SearchQuery { pattern: "***", regex: false }, sparse = false
+cc b4acc06c23d601612d8aab06df808ded0adec105ad8dd087147592097f77bd8f # shrinks to bytes = [97, 13, 10, 98], query = SearchQuery { pattern: "a\\nb", regex: true }, sparse = false
+cc fc225a3eab5a00d200b91a72e5adc094022bdd026e142de2e1bd9c3ecd861852 # shrinks to bytes = [65, 98, 32, 107], query = SearchQuery { pattern: "[ab]", regex: true }, sparse = false
+cc a0bd81edc76b6482cf2ef452912fe9e6d7dd2de9320c1b3e22a484cf1d9c4e9f # shrinks to bytes = [255], query = SearchQuery { pattern: "�", regex: true }, sparse = false
+cc bb98d3e78816c80525b62ebf39c0b85c6724fee56e9d01277df5de4a166ab861 # shrinks to bytes = [45, 112, 97, 115, 115, 119, 111, 114, 100, 61, 120], query = SearchQuery { pattern: "\\*\\*\\*", regex: true }, sparse = false
+cc 8331554925f8a3f214b6a10176e442250c879f2ea3ddbc479905848187ca5cdc # shrinks to bytes = [112, 97, 115, 115, 119, 111, 114, 100, 32, 61, 32, 34, 97, 98, 34, 59], query = SearchQuery { pattern: "\\*\\*\\*", regex: true }, sparse = false
+cc e4e839d3d07cc762f61371ab8b2b607238811aa757f05a8ac65b6e0ae94e4735 # shrinks to bytes = [97, 13, 10, 98], query = SearchQuery { pattern: "a\\nb", regex: true }, sparse = false
+cc d64da901678f6bb982f8bb96bd3389358467b8e88fb192d7b8f2eccf596342de # shrinks to bytes = [107], query = SearchQuery { pattern: "k|AB", regex: true }, sparse = false

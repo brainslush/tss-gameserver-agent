@@ -1,5 +1,5 @@
-//! Builds the agent's working parts over a host: topology, monitor, audit log, controller and
-//! request handler.
+//! Builds the agent's working parts over a host: topology, monitor, log registry, audit log,
+//! controller and request handler.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -13,9 +13,12 @@ use tokio::sync::broadcast;
 use crate::audit::{AUDIT_FILE, AuditLog};
 use crate::controller::Controller;
 use crate::handler::AgentHandler;
+use crate::handlers::logs::LogsHandler;
+use crate::logs::Registry;
 use crate::monitor::{self, Settings};
 
-/// Starts the monitor and builds the handler. Call inside a tokio runtime.
+/// Starts the monitor and the log registry (indexing the current logs, on `config`'s memory
+/// cap and follow interval) and builds the handler. Call inside a tokio runtime.
 ///
 /// # Errors
 /// When the audit file can't be opened or the host's events can't be subscribed to.
@@ -44,6 +47,19 @@ where
     )
     .await
     .map_err(|e| format!("watching the host: {e}"))?;
+    let registry = Registry::spawn(
+        Arc::clone(&host),
+        Arc::clone(&topo),
+        config,
+        &monitor,
+        pushes.clone(),
+    )
+    .await;
+    let logs = Arc::new(LogsHandler::new(
+        registry,
+        Arc::clone(&topo),
+        config.allowlist().clone(),
+    ));
     let controller = Controller::new(
         host,
         Arc::clone(&topo),
@@ -53,6 +69,6 @@ where
         pushes.clone(),
         audit,
     );
-    let handler = Arc::new(AgentHandler::new(controller, monitor, topo, build));
+    let handler = Arc::new(AgentHandler::new(controller, monitor, topo, build, logs));
     Ok((handler, pushes))
 }

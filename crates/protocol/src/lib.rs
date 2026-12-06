@@ -23,7 +23,7 @@ pub use ids::{
 };
 pub use logs::{
     Entry, Filter, LogError, LogFileInfo, LogKind, LogRef, Milestone, Page, PageLimit,
-    PageLimitError, PatternGroup, PlaceholderValues, SearchPage, SearchQuery, Severity,
+    PageLimitError, PatternGroup, PlaceholderValues, SearchPage, SearchQuery, Severity, TailEnd,
     TimelinePage, TimelineRow, ValueCount,
 };
 pub use state::{

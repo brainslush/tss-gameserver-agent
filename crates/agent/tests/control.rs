@@ -311,14 +311,16 @@ async fn snapshot_request_answers_from_the_table() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn log_requests_are_unsupported() {
+async fn log_requests_are_answered() {
     let c = controlled().await;
-    assert_eq!(
-        c.request(Request::ListLogs {
-            service: id("TSS-HC1")
+    let listed = c
+        .request(Request::ListLogs {
+            service: id("TSS-HC1"),
         })
-        .await,
-        Response::Unsupported
+        .await;
+    assert!(
+        matches!(&listed, Response::Logs { files } if !files.is_empty()),
+        "{listed:?}"
     );
 }
 

@@ -9,3 +9,8 @@ include = ["TSS*"]
 label = "TSS Combat"
 server = "TSS Combat Server"
 headless = ["TSS-HC1", "TSS-HC2"]
+
+# Optional: the memory cap on all log indexes together, in MiB (64..=65536, default 1024).
+# Over it, old files' indexes are dropped (rebuilt on demand) and current ones turn sparse.
+# [logs]
+# memory_mib = 1024

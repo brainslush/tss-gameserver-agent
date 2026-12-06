@@ -12,6 +12,8 @@ use agent::audit::{AUDIT_FILE, AuditLog};
 use agent::controller::Controller;
 use agent::dispatch::Handler;
 use agent::handler::AgentHandler;
+use agent::handlers::logs::LogsHandler;
+use agent::logs::Registry;
 use agent::monitor::{self, MonitorHandle, Settings};
 use agent_core::Config;
 use agent_core::config::WinPath;
@@ -175,11 +177,25 @@ pub async fn controlled_with(setup: impl FnOnce(&MockHost)) -> Controlled {
         m.pushes.clone(),
         AuditLog::open(&audit).unwrap(),
     );
+    let registry = Registry::spawn(
+        Arc::new(m.host.clone()),
+        Arc::clone(&m.topo),
+        &config(),
+        &m.monitor,
+        m.pushes.clone(),
+    )
+    .await;
+    let logs = Arc::new(LogsHandler::new(
+        registry,
+        Arc::clone(&m.topo),
+        config().allowlist().clone(),
+    ));
     let handler = Arc::new(AgentHandler::new(
         controller,
         m.monitor.clone(),
         Arc::clone(&m.topo),
         "test".into(),
+        logs,
     ));
     Controlled {
         m,

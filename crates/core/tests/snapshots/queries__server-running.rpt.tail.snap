@@ -1,0 +1,7 @@
+---
+source: crates/core/tests/queries.rs
+expression: render(&p)
+---
+-- ServerStart at 0 @1796388456000
+folded   0..=11  g0   x12 @1796388456000..1796388636000
+next: None

@@ -2,6 +2,7 @@
 
 mod support;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -291,4 +292,34 @@ async fn wrong_host_certificate_fails_before_hello() {
     let _agent = start_agent(url, AgentKey::generate().unwrap(), Unsupported);
     assert!(eventually(Duration::from_secs(1), || server.failed_handshakes() >= 2).await);
     assert_eq!(server.connections().len(), 0);
+}
+
+/// Counts how often a connection ended.
+struct Counting(Arc<AtomicUsize>);
+
+impl Handler for Counting {
+    fn handle(
+        &self,
+        _actor: Actor,
+        _request: Request,
+    ) -> impl std::future::Future<Output = Response> + Send {
+        std::future::ready(Response::Unsupported)
+    }
+
+    fn disconnected(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn connection_end_tells_the_handler() {
+    let key = AgentKey::generate().unwrap();
+    let vk = key.verifying_key();
+    let server = TestServer::start(move |mut conn, _| async move {
+        let _ = conn.authenticate(&vk, V1).await;
+    })
+    .await;
+    let ended = Arc::new(AtomicUsize::new(0));
+    let _agent = start_agent(server.url(), key, Counting(Arc::clone(&ended)));
+    assert!(eventually(LIMIT, || ended.load(Ordering::SeqCst) >= 1).await);
 }

@@ -111,6 +111,7 @@ async fn attempt<H: Handler>(
     let since = Instant::now();
     let end = serve(ws, Arc::clone(handler), pushes.subscribe(), timings).await;
     tracing::warn!(?end, "connection ended");
+    handler.disconnected();
     Outcome::Ended {
         healthy: since.elapsed() >= timings.stable_after,
     }

@@ -393,3 +393,63 @@ fn unknown_patterns_key_is_rejected() {
         Err(ConfigError::Toml { .. })
     ));
 }
+
+#[test]
+fn logs_default_when_absent() {
+    let config = Config::parse(AGENT, None).unwrap();
+    assert_eq!(config.logs().memory_bytes(), 1024 * 1024 * 1024);
+}
+
+#[test]
+fn logs_section_parses() {
+    for mib in [64u64, 2048, 65_536] {
+        let text = format!("{AGENT}\n[logs]\nmemory_mib = {mib}\n");
+        let config = Config::parse(&text, None).unwrap();
+        assert_eq!(
+            config.logs().memory_bytes() as u64,
+            mib * 1024 * 1024,
+            "{mib}"
+        );
+    }
+}
+
+#[test]
+fn bad_logs_value_is_a_problem() {
+    for mib in [0u64, 63, 65_537] {
+        let text = format!("{AGENT}\n[logs]\nmemory_mib = {mib}\n");
+        assert_eq!(
+            problems(&text, None),
+            vec![Problem::BadLogsValue {
+                field: "memory_mib"
+            }],
+            "{mib}"
+        );
+    }
+    // Reported together with every other problem.
+    let text = format!("follow_interval_ms = 1\n{AGENT}\n[logs]\nmemory_mib = 1\n");
+    assert_eq!(
+        problems(&text, None),
+        vec![
+            Problem::BadFollowInterval,
+            Problem::BadLogsValue {
+                field: "memory_mib"
+            }
+        ]
+    );
+    assert!(
+        Problem::BadLogsValue {
+            field: "memory_mib"
+        }
+        .to_string()
+        .contains("logs.memory_mib")
+    );
+}
+
+#[test]
+fn unknown_logs_key_is_rejected() {
+    let text = format!("{AGENT}\n[logs]\nfoo = 1\n");
+    assert!(matches!(
+        Config::parse(&text, None),
+        Err(ConfigError::Toml { .. })
+    ));
+}

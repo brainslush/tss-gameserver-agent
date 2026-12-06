@@ -46,8 +46,8 @@ description = "Run all checks"
 depends = ["check:*"]
 
 [tasks.bench]
-description = "Benchmark the pattern engine, best of 3 runs, failing below 50 MB/s (TSS_BENCH_MIN overrides) or on a wrong result"
-run = "cargo bench -p agent-core --bench patterns --locked"
+description = "Benchmark the pattern engine (best of 3, failing below 50 MB/s, TSS_BENCH_MIN overrides) and a search over 1 GB (failing above 2 s, TSS_BENCH_SEARCH_MAX_S overrides), or on a wrong result"
+run = "cargo bench -p agent-core --bench patterns --bench search --locked"
 
 [tasks.fmt]
 description = "Format the workspace"

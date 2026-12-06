@@ -3,10 +3,22 @@
 
 pub mod addressing;
 pub mod entry;
+pub mod queries;
 pub mod reader;
 pub mod redact;
+pub mod search;
+pub mod source;
 
 pub use addressing::{GameRun, Listed, LogFile, LogSource};
 pub use entry::{Entry, EntryKind, MAX_TEXT, ScriptError};
+pub use queries::{
+    NeedsScan, PlannedRow, RangeScan, TimelinePlan, Zone, fill_timeline, plan_expand,
+    plan_timeline, problems, problems_from_entries, problems_from_groups, to_wire_entry,
+};
 pub use reader::{EntryParser, MAX_RECORD, ResumePoint};
 pub use redact::redact;
+pub use search::{Block, Matcher, SearchPlan, SearchTurn, plan_blocks, search_blocks};
+pub use source::{ByteSource, MemSource, RAW_LINE_MAX, RawChunk, Updater, read_entries, read_raw};
+
+/// The most text one answer carries, leaving room in a WebSocket frame for the envelope.
+pub const FRAME_BUDGET: usize = 960 * 1024;

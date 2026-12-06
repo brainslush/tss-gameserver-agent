@@ -57,6 +57,38 @@ pub const DEFAULT_FOLLOW_INTERVAL: Duration = Duration::from_millis(250);
 /// The range `follow_interval_ms` must be in.
 const FOLLOW_INTERVAL_MS: std::ops::RangeInclusive<u64> = 50..=5000;
 
+/// The log index memory cap when `agent.toml` doesn't set one, in MiB.
+pub const DEFAULT_LOGS_MEMORY_MIB: u64 = 1024;
+/// The range `[logs] memory_mib` must be in.
+const LOGS_MEMORY_MIB: std::ops::RangeInclusive<u64> = 64..=65_536;
+
+/// The checked `[logs]` section: how the agent serves logs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogsConfig {
+    memory_bytes: usize,
+}
+
+impl LogsConfig {
+    /// The cap on the memory of all log indexes together, in bytes (`memory_mib`). Over it,
+    /// old files' indexes are dropped and current ones turn sparse.
+    #[must_use]
+    pub fn memory_bytes(self) -> usize {
+        self.memory_bytes
+    }
+}
+
+impl Default for LogsConfig {
+    fn default() -> Self {
+        Self {
+            memory_bytes: mib_to_bytes(DEFAULT_LOGS_MEMORY_MIB),
+        }
+    }
+}
+
+fn mib_to_bytes(mib: u64) -> usize {
+    usize::try_from(mib.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX)
+}
+
 /// Which site URLs the config accepts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SitePolicy {
@@ -108,6 +140,10 @@ pub enum Problem {
     BadPatternValue {
         field: &'static str,
     },
+    /// A `[logs]` number outside its range.
+    BadLogsValue {
+        field: &'static str,
+    },
     Allowlist(AllowlistError),
     /// A service named in `used_in` ("instance" or "discovered") that the allowlist doesn't permit.
     NotPermitted {
@@ -146,6 +182,12 @@ impl fmt::Display for Problem {
                 write!(f, "{key} is not a valid regex: {message}")
             }
             Self::BadPatternValue { field } => write!(f, "patterns.{field} is out of range"),
+            Self::BadLogsValue { field } => write!(
+                f,
+                "logs.{field} must be between {} and {}",
+                LOGS_MEMORY_MIB.start(),
+                LOGS_MEMORY_MIB.end()
+            ),
             Self::Allowlist(e) => e.fmt(f),
             Self::NotPermitted { service, used_in } => write!(
                 f,
@@ -273,6 +315,7 @@ pub struct Config {
     rate_limits: RateLimits,
     follow_interval: Duration,
     patterns: PatternsConfig,
+    logs: LogsConfig,
     discovered: Option<Discovered>,
 }
 
@@ -354,6 +397,7 @@ impl Config {
         };
         let rate_limits = parse_rate_limits(&raw.rate_limits, &mut problems);
         let patterns = parse_patterns(raw.patterns, &mut problems);
+        let logs = parse_logs(&raw.logs, &mut problems);
         let allowlist = Allowlist::new(
             raw.allowlist.mode,
             &raw.allowlist.include,
@@ -389,6 +433,7 @@ impl Config {
                 rate_limits,
                 follow_interval,
                 patterns,
+                logs,
                 discovered,
             }),
             _ => Err(ConfigError::Invalid(problems)),
@@ -431,6 +476,12 @@ impl Config {
     #[must_use]
     pub fn patterns(&self) -> &PatternsConfig {
         &self.patterns
+    }
+
+    /// How logs are served; defaults when `[logs]` is absent.
+    #[must_use]
+    pub fn logs(&self) -> &LogsConfig {
+        &self.logs
     }
 
     /// `None` until `agent discover` has run.
@@ -492,6 +543,21 @@ fn parse_rate_limits(raw: &agent::RawRateLimits, problems: &mut Vec<Problem>) ->
     RateLimits {
         per_service_per_minute: raw.per_service_per_minute,
         global_per_minute: raw.global_per_minute,
+    }
+}
+
+fn parse_logs(raw: &agent::RawLogs, problems: &mut Vec<Problem>) -> LogsConfig {
+    match raw.memory_mib {
+        None => LogsConfig::default(),
+        Some(mib) if LOGS_MEMORY_MIB.contains(&mib) => LogsConfig {
+            memory_bytes: mib_to_bytes(mib),
+        },
+        Some(_) => {
+            problems.push(Problem::BadLogsValue {
+                field: "memory_mib",
+            });
+            LogsConfig::default()
+        }
     }
 }
 

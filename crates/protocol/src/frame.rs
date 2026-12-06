@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::control::{Action, ControlError, OperationAction, OperationResult, Target};
 use crate::logs::{
     Entry, Filter, LogError, LogFileInfo, LogRef, Page, PatternGroup, SearchPage, SearchQuery,
-    TimelinePage,
+    TailEnd, TimelinePage,
 };
 use crate::state::{A2sInfo, DriftWarning, ServiceStatus, Snapshot};
 use crate::{
@@ -102,6 +102,9 @@ pub enum Request {
     Expand {
         log: LogRef,
         first_index: u64,
+        /// The last entry index of the fold; without it, the raw-consecutive run.
+        #[serde(default)]
+        last_index: Option<u64>,
         page: Page,
     },
     Search {
@@ -146,6 +149,9 @@ pub enum Response {
     },
     Problems {
         groups: Vec<PatternGroup>,
+        /// Groups dropped to fit the size budget.
+        #[serde(default)]
+        omitted: u64,
     },
     Timeline {
         page: TimelinePage,
@@ -160,6 +166,9 @@ pub enum Response {
     Raw {
         text: String,
         eof: bool,
+        /// Offset to continue from; `None` at the end of the file.
+        #[serde(default)]
+        next: Option<u64>,
     },
     Tailing {
         subscription: SubscriptionId,
@@ -202,6 +211,11 @@ pub enum Push {
     Tail {
         subscription: SubscriptionId,
         entries: Vec<Entry>,
+    },
+    /// A tail subscription ended; no more `Tail` pushes follow for it.
+    TailEnded {
+        subscription: SubscriptionId,
+        reason: TailEnd,
     },
     #[serde(other)]
     Unknown,

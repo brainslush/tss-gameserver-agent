@@ -1,0 +1,21 @@
+---
+source: crates/core/tests/queries.rs
+expression: render(&p)
+---
+-- ServerStart at 0 @-
+folded   0..=12  g0   x13 @-..1796341274000
+entry   13       g1   Error @1796341318000 Error: Bone headcutscene doesn't exist in skeleton OFP2_ManSkeleton
+folded  14..=19  g0   x6 @1796341318000..1796341320000
+-- Listening at 20 @1796341320000
+entry   20       g2   Info @1796341320000 Initializing Steam server - Game Port: 2330, Steam Query Port: 2331
+entry   21       g3   Info @1796341320000 Steam AppId from steam_appid.txt: 107410
+entry   22       g4   Info @1796341320000 Analytics disabled.
+-- InBrowser at 23 @1796341321000
+entry   23       g5   Info @1796341321000 Connected to Steam servers
+folded  24..=28  g6   x5 @1796341380000..1796341440000
+entry   29       g7   Info @1796341467000 Deinitialized shape [Class: "C_Soldier_VR_F"; Shape: "a3\characters_f_bootcamp\common\vr_soldier_f.p
+entry   30       g8   Info @1796341467000 d:\Bis\Source\Stable\Futura\lib\Network\networkServer.cpp ClearNetServer:NOT IMPLEMENTED - briefing!
+-- CleanShutdown at 31 @1796341469000
+entry   31       g9   Info @1796341469000 Memory should be free now.
+entry   32       g10  Info @1796341469000   29824 B not deallocated
+next: None

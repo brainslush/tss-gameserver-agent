@@ -1,0 +1,15 @@
+---
+source: crates/core/tests/queries.rs
+expression: render(&p)
+---
+-- MissionLoaded at 0 @-
+folded   0..=3   g0   x4 @-..-
+entry    4       g1   Error @- Error in expression < = 1;
+entry    5       g2   Error @- Error in expression <or.VR\e4_syntax.sqf"
+entry    6       g3   Error @- Error in expression <r_generator.VR\e5_suspend.sqf"
+entry    7       g4   Error @- Error in expression <or.VR\e2_type.sqf"
+entry    8       g0   Noise @- "[1,2,scalar NaN]"
+entry    9       g5   Error @- Error in expression <_multiline.sqf"
+entry   10       g6   Error @- Error in expression <ator.VR\e6_fn.sqf"
+folded  11..=13  g7   x3 @-..-
+next: None

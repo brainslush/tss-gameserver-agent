@@ -1,0 +1,15 @@
+---
+source: crates/core/tests/queries.rs
+expression: render(&p)
+---
+folded   0..=2   g0   x3 @-..1796341066000
+entry    3       g1   Info @1796341066000 sessionID: 3a60c523cc11f7d7589504bbb85297e1b491888f
+folded   4..=5   g2   x2 @1796341065000..1796341065000
+entry    6       g3   Info @1796341066000 MovesType CfgMovesMaleSdr load time 1609.0 ms
+entry    7       g1   Info @1796341066000 sessionID: 3a60c523cc11f7d7589504bbb85297e1b491888f
+entry    8       g4   Info @1796341101000 Deinitialized shape [Class: "C_Soldier_VR_F"; Shape: "a3\characters_f_bootcamp\common\vr_soldier_f.p
+entry    9       g5   Info @1796341101000 d:\Bis\Source\Stable\Futura\lib\Network\networkServer.cpp ClearNetServer:NOT IMPLEMENTED - briefing!
+-- CleanShutdown at 10 @1796341103000
+entry   10       g6   Info @1796341103000 Memory should be free now.
+entry   11       g7   Info @1796341103000   22944 B not deallocated
+next: None

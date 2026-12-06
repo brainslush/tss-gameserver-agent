@@ -20,6 +20,15 @@ pub(super) struct RawAgent {
     pub follow_interval_ms: Option<u64>,
     #[serde(default)]
     pub patterns: RawPatterns,
+    #[serde(default)]
+    pub logs: RawLogs,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RawLogs {
+    /// The cap on all log indexes together, in MiB.
+    pub memory_mib: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]

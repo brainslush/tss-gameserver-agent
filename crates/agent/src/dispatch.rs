@@ -16,6 +16,10 @@ use crate::backoff::Timings;
 /// decides when it has waited long enough.
 pub trait Handler: Send + Sync + 'static {
     fn handle(&self, actor: Actor, request: Request) -> impl Future<Output = Response> + Send;
+
+    /// The connection to tss-page ended (whatever the reason): drop what was kept for it,
+    /// such as log tails. Called once per served connection, after [`serve`] returns.
+    fn disconnected(&self) {}
 }
 
 /// Answers every request with [`Response::Unsupported`].
@@ -47,12 +51,34 @@ pub enum ServeEnd {
     Error(String),
 }
 
-/// Serves an authenticated connection until it ends.
+/// Serves an authenticated connection until it ends. When it returns, every request task of
+/// the connection has finished or been cancelled, so what the caller does next (such as
+/// [`Handler::disconnected`]) can't race a request still running.
 pub async fn serve<S, H>(
+    ws: S,
+    handler: Arc<H>,
+    pushes: broadcast::Receiver<Push>,
+    timings: &Timings,
+) -> ServeEnd
+where
+    S: Stream<Item = Result<Message, WsError>> + Sink<Message, Error = WsError> + Send + 'static,
+    H: Handler,
+{
+    let mut tasks = JoinSet::new();
+    let end = serve_requests(ws, handler, pushes, timings, &mut tasks).await;
+    // Aborts the request tasks still running and waits until they are gone: dropping the set
+    // would only abort them, and one being polled on another worker could still act.
+    tasks.shutdown().await;
+    end
+}
+
+/// [`serve`]'s loop; request tasks go to `tasks`.
+async fn serve_requests<S, H>(
     ws: S,
     handler: Arc<H>,
     mut pushes: broadcast::Receiver<Push>,
     timings: &Timings,
+    tasks: &mut JoinSet<()>,
 ) -> ServeEnd
 where
     S: Stream<Item = Result<Message, WsError>> + Sink<Message, Error = WsError> + Send + 'static,
@@ -60,8 +86,6 @@ where
 {
     let (mut sink, mut stream) = ws.split();
     let (out, mut outgoing) = mpsc::channel::<Message>(64);
-    // Request tasks; dropping the set (when this returns) aborts the ones still running.
-    let mut tasks = JoinSet::new();
     let mut writer = AbortOnDrop(tokio::spawn(async move {
         while let Some(message) = outgoing.recv().await {
             if let Err(e) = sink.send(message).await {
@@ -125,6 +149,7 @@ where
 #[cfg(test)]
 mod tests {
     use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::task::{Context, Poll};
     use std::time::Duration;
 
@@ -165,6 +190,86 @@ mod tests {
         ping_every: Duration::from_millis(50),
         silence_limit: Duration::from_millis(200),
     };
+
+    /// Reads what the test feeds it; every write succeeds and goes nowhere.
+    struct Loopback(mpsc::UnboundedReceiver<Result<Message, WsError>>);
+
+    impl Stream for Loopback {
+        type Item = Result<Message, WsError>;
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.0.poll_recv(cx)
+        }
+    }
+
+    impl Sink<Message> for Loopback {
+        type Error = WsError;
+        fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), WsError>> {
+            Poll::Ready(Ok(()))
+        }
+        fn start_send(self: Pin<&mut Self>, _: Message) -> Result<(), WsError> {
+            Ok(())
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), WsError>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), WsError>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Sets its flag when dropped.
+    struct SetOnDrop(Arc<AtomicBool>);
+
+    impl Drop for SetOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Starts every request and never finishes one; a request's state is dropped with it.
+    struct Forever {
+        started: Arc<AtomicBool>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Handler for Forever {
+        fn handle(&self, _: Actor, _: Request) -> impl Future<Output = Response> + Send {
+            let started = Arc::clone(&self.started);
+            let guard = SetOnDrop(Arc::clone(&self.dropped));
+            async move {
+                let _guard = guard;
+                started.store(true, Ordering::SeqCst);
+                std::future::pending().await
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn request_tasks_are_gone_when_serve_returns() {
+        let (feed, incoming) = mpsc::unbounded_channel();
+        let handler = Arc::new(Forever {
+            started: Arc::new(AtomicBool::new(false)),
+            dropped: Arc::new(AtomicBool::new(false)),
+        });
+        let request = r#"{"type":"request","id":1,"actor":{"account_id":"u","display_name":"d"},"body":{"kind":"snapshot"}}"#;
+        feed.send(Ok(Message::text(request))).unwrap();
+        let started = Arc::clone(&handler.started);
+        // The page hangs up once the request runs.
+        tokio::spawn(async move {
+            while !started.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+            drop(feed);
+        });
+        let (_pushes, rx) = broadcast::channel(4);
+        let end = serve(Loopback(incoming), Arc::clone(&handler), rx, &TIMINGS).await;
+        assert_eq!(end, ServeEnd::Closed);
+        // Before anything else runs: what `disconnected` does next can't race a request.
+        assert!(
+            handler.dropped.load(Ordering::SeqCst),
+            "a request outlived serve"
+        );
+    }
 
     #[tokio::test]
     async fn dead_writer_ends_the_connection() {

@@ -237,6 +237,21 @@ pub struct SearchPage {
     pub truncated: bool,
 }
 
+/// Why a tail subscription ended.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum TailEnd {
+    /// A newer file became the current one; resubscribe to `next`.
+    Rotated {
+        /// The new current file.
+        next: FileId,
+    },
+    /// The file was deleted.
+    FileGone,
+    #[serde(other)]
+    Unknown,
+}
+
 /// Why a log request failed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
@@ -249,6 +264,11 @@ pub enum LogError {
         message: String,
     },
     Timeout,
+    /// The file's index isn't ready yet; ask again shortly.
+    Indexing {
+        /// How much of the file is indexed so far, `0..=100`.
+        percent: u8,
+    },
     #[serde(other)]
     Unknown,
 }

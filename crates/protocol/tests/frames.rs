@@ -167,6 +167,7 @@ fn response() -> impl Strategy<Value = Response> {
                     samples: vec![],
                     values: vec![],
                 }],
+                omitted: count % 7,
             }
         }),
         Just(Response::LogError {
@@ -349,12 +350,62 @@ fn operation_finished_wire_shape_is_pinned() {
 }
 
 #[test]
-fn current_version_is_1_2() {
+fn current_is_1_3() {
     assert_eq!(
         ProtocolVersion::CURRENT,
-        ProtocolVersion { major: 1, minor: 2 }
+        ProtocolVersion { major: 1, minor: 3 }
     );
-    assert_eq!(ProtocolVersion::CURRENT.to_string(), "1.2");
+    assert_eq!(ProtocolVersion::CURRENT.to_string(), "1.3");
+}
+
+#[test]
+fn tail_ended_round_trips() {
+    let frame = Frame::Push {
+        body: Push::TailEnded {
+            subscription: SubscriptionId::new(7),
+            reason: TailEnd::Rotated {
+                next: FileId::try_from("next.rpt").unwrap(),
+            },
+        },
+    };
+    assert_eq!(decode(&encode(&frame)).unwrap(), frame);
+    let gone = Push::TailEnded {
+        subscription: SubscriptionId::new(1),
+        reason: TailEnd::FileGone,
+    };
+    let json = serde_json::to_string(&gone).unwrap();
+    assert_eq!(serde_json::from_str::<Push>(&json).unwrap(), gone);
+}
+
+#[test]
+fn unknown_tail_end_is_unknown() {
+    let end: TailEnd = serde_json::from_str(r#"{"reason":"something_new"}"#).unwrap();
+    assert_eq!(end, TailEnd::Unknown);
+}
+
+#[test]
+fn v1_2_expand_and_raw_decode() {
+    let expand = r#"{"kind":"expand","log":{"service":"a","kind":"rpt","file":"x.rpt"},"first_index":3,"page":{"limit":10}}"#;
+    match serde_json::from_str::<Request>(expand).unwrap() {
+        Request::Expand { last_index, .. } => assert_eq!(last_index, None),
+        other => panic!("{other:?}"),
+    }
+    match serde_json::from_str::<Response>(r#"{"kind":"raw","text":"x","eof":true}"#).unwrap() {
+        Response::Raw { next, eof, .. } => assert!(eof && next.is_none()),
+        other => panic!("{other:?}"),
+    }
+    match serde_json::from_str::<Response>(r#"{"kind":"problems","groups":[]}"#).unwrap() {
+        Response::Problems { omitted, .. } => assert_eq!(omitted, 0),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn indexing_round_trips() {
+    let error = LogError::Indexing { percent: 42 };
+    let json = serde_json::to_string(&error).unwrap();
+    assert_eq!(json, r#"{"reason":"indexing","percent":42}"#);
+    assert_eq!(serde_json::from_str::<LogError>(&json).unwrap(), error);
 }
 
 #[test]

@@ -1,5 +1,5 @@
 //! Answers tss-page's requests: the snapshot from the monitor's table, control through the
-//! controller. Log requests come with #10–#12.
+//! controller, log requests through [`LogsHandler`].
 
 use std::future::Future;
 use std::sync::Arc;
@@ -11,6 +11,7 @@ use agent_protocol::{Actor, Request, Response};
 
 use crate::controller::Controller;
 use crate::dispatch::Handler;
+use crate::handlers::logs::LogsHandler;
 use crate::monitor::{MonitorHandle, snapshot};
 
 /// The agent's request handler.
@@ -19,6 +20,7 @@ pub struct AgentHandler<H: HostBackend + 'static> {
     monitor: MonitorHandle,
     topo: Arc<Topology>,
     build: String,
+    logs: Arc<LogsHandler<H>>,
 }
 
 impl<H: HostBackend + 'static> AgentHandler<H> {
@@ -28,19 +30,26 @@ impl<H: HostBackend + 'static> AgentHandler<H> {
         monitor: MonitorHandle,
         topo: Arc<Topology>,
         build: String,
+        logs: Arc<LogsHandler<H>>,
     ) -> Self {
         Self {
             controller,
             monitor,
             topo,
             build,
+            logs,
         }
     }
 }
 
-impl<H: HostBackend + 'static> Handler for AgentHandler<H> {
+impl<H> Handler for AgentHandler<H>
+where
+    H: HostBackend + 'static,
+    H::File: 'static,
+{
     fn handle(&self, actor: Actor, request: Request) -> impl Future<Output = Response> + Send {
         let controller = Arc::clone(&self.controller);
+        let logs = Arc::clone(&self.logs);
         let snap = matches!(request, Request::Snapshot)
             .then(|| snapshot(&self.monitor.table().borrow(), &self.topo, &self.build));
         async move {
@@ -59,8 +68,20 @@ impl<H: HostBackend + 'static> Handler for AgentHandler<H> {
                         .submit(actor, Op::RestartInstance { instance })
                         .await
                 }
-                _ => Response::Unsupported,
+                request @ (Request::ListLogs { .. }
+                | Request::Problems { .. }
+                | Request::Timeline { .. }
+                | Request::Expand { .. }
+                | Request::Search { .. }
+                | Request::Raw { .. }
+                | Request::Tail { .. }
+                | Request::Untail { .. }) => logs.handle(request).await,
+                Request::Unknown => Response::Unsupported,
             }
         }
+    }
+
+    fn disconnected(&self) {
+        self.logs.disconnected();
     }
 }

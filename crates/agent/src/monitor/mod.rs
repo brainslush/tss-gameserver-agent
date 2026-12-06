@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_core::Allowlist;
+use agent_core::config::WinPath;
 use agent_core::control::Current;
 use agent_core::drift::{HostService, drift};
 use agent_core::state::{hc_state, server_state};
@@ -75,6 +76,18 @@ pub struct FollowedLine {
     pub text: Arc<str>,
 }
 
+/// A change in a watched directory, as the host reported it: what to re-list, not what is
+/// there now (for the log registry).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DirEvent {
+    /// A file appeared in `dir`.
+    Created { dir: WinPath, name: String },
+    /// A file disappeared from `dir`.
+    Removed { dir: WinPath, name: String },
+    /// Events may have been lost: re-list every directory.
+    Resync,
+}
+
 /// A re-read request, with who to tell once it is in the table.
 type Recheck = (ServiceId, Option<oneshot::Sender<()>>);
 
@@ -84,6 +97,7 @@ pub struct MonitorHandle {
     table: watch::Receiver<Table>,
     recheck: mpsc::UnboundedSender<Recheck>,
     lines: broadcast::Sender<FollowedLine>,
+    dirs: broadcast::Sender<DirEvent>,
 }
 
 impl MonitorHandle {
@@ -110,6 +124,13 @@ impl MonitorHandle {
     #[must_use]
     pub fn lines(&self) -> broadcast::Receiver<FollowedLine> {
         self.lines.subscribe()
+    }
+
+    /// Every directory event of the monitor's host watch from now on. A lagging receiver
+    /// should re-list everything, as for [`DirEvent::Resync`].
+    #[must_use]
+    pub fn dir_events(&self) -> broadcast::Receiver<DirEvent> {
+        self.dirs.subscribe()
     }
 }
 
@@ -151,6 +172,7 @@ struct Monitor<H: HostBackend> {
     clock: Arc<dyn Clock>,
     pushes: broadcast::Sender<Push>,
     lines: broadcast::Sender<FollowedLine>,
+    dirs: broadcast::Sender<DirEvent>,
     table: watch::Sender<Table>,
     svcs: BTreeMap<ServiceId, Svc<H::File>>,
     /// The drift found by the last check.
@@ -197,6 +219,7 @@ where
     let host_watch = blocking(move || watch_host.watch(&services, &dirs, sink)).await?;
     let (table_tx, table_rx) = watch::channel(Table::default());
     let (lines, _) = broadcast::channel(1024);
+    let (dirs, _) = broadcast::channel(1024);
     let (recheck_tx, recheck_rx) = mpsc::unbounded_channel();
     let svcs = topo
         .services()
@@ -211,6 +234,7 @@ where
         clock,
         pushes,
         lines: lines.clone(),
+        dirs: dirs.clone(),
         table: table_tx,
         svcs,
         drift: Vec::new(),
@@ -228,6 +252,7 @@ where
         table: table_rx,
         recheck: recheck_tx,
         lines,
+        dirs,
     })
 }
 
@@ -262,6 +287,7 @@ where
         loop {
             tokio::select! {
                 Some(event) = events.recv() => {
+                    self.forward_dir_event(&event);
                     match event {
                         HostEvent::Service(id) => self.refresh(&id).await,
                         HostEvent::FileCreated { dir, .. } | HostEvent::FileRemoved { dir, .. } => {
@@ -305,6 +331,23 @@ where
                 }
             }
         }
+    }
+
+    /// Passes a directory event on to [`MonitorHandle::dir_events`].
+    fn forward_dir_event(&self, event: &HostEvent) {
+        let forwarded = match event {
+            HostEvent::FileCreated { dir, name } => DirEvent::Created {
+                dir: dir.clone(),
+                name: name.clone(),
+            },
+            HostEvent::FileRemoved { dir, name } => DirEvent::Removed {
+                dir: dir.clone(),
+                name: name.clone(),
+            },
+            HostEvent::Resync => DirEvent::Resync,
+            HostEvent::Service(_) => return,
+        };
+        let _ = self.dirs.send(forwarded);
     }
 
     async fn refresh_all(&mut self) {
