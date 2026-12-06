@@ -257,6 +257,11 @@ pub(crate) fn service_dacl(service: &windows_service::service::Service) -> io::R
             return Err(e);
         }
     }
+    if needed == 0 {
+        return Err(io::Error::other(
+            "the service manager reported an empty security descriptor",
+        ));
+    }
     // A `u64` buffer keeps the descriptor aligned.
     let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
     // SAFETY: `buf` holds at least `needed` bytes; the handle is valid for the call.

@@ -27,11 +27,14 @@ pub(super) fn list_dir(dir: &WinPath) -> Result<Vec<DirEntry>, HostError> {
         if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             continue;
         }
+        let modified = meta.modified().map_err(|e| io_error(&e, dir))?;
         entries.push(DirEntry {
             name: entry.file_name().to_string_lossy().into_owned(),
             size: meta.len(),
-            modified: meta.modified().map_err(|e| io_error(&e, dir))?,
-            created: meta.created().map_err(|e| io_error(&e, dir))?,
+            modified,
+            // A file system without creation times still lists: the run starts at the
+            // last write, the best guess left.
+            created: meta.created().unwrap_or(modified),
         });
     }
     Ok(entries)

@@ -49,6 +49,14 @@ pub struct ServiceInfo {
     pub path_name: String,
 }
 
+/// Every installed service, and those that couldn't be read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServiceListing {
+    pub services: Vec<ServiceInfo>,
+    /// The raw names (lossy UTF-8) of the services whose name or config couldn't be read.
+    pub unreadable: Vec<String>,
+}
+
 /// The game process (`arma3server_x64.exe`) under a service's wrapper.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GameProcess {
@@ -206,6 +214,18 @@ pub trait HostBackend: Send + Sync {
     /// # Errors
     /// When the service manager can't be asked.
     fn services(&self) -> Result<Vec<ServiceInfo>, HostError>;
+
+    /// Every installed service, and the names of those whose name or config couldn't be
+    /// read (Windows: as [`services`](Self::services), which leaves those out).
+    ///
+    /// # Errors
+    /// When the service manager can't be asked.
+    fn service_listing(&self) -> Result<ServiceListing, HostError> {
+        self.services().map(|services| ServiceListing {
+            services,
+            unreadable: Vec::new(),
+        })
+    }
 
     /// One service's status (Windows: `QueryServiceStatusEx`, `QueryServiceConfigW`).
     ///

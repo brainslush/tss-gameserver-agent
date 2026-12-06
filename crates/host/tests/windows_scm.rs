@@ -192,6 +192,23 @@ fn install_query_start_stop() {
 }
 
 /// Polls `query` until `done` holds for its result; panics after `limit`.
+#[test]
+#[ignore = "needs admin; CI runs it"]
+fn service_listing_lists_a_readable_service() {
+    let name = format!("tss agent listing test {}", std::process::id());
+    let _installed = Installed::new(&name);
+    let host = WindowsHost::new();
+    let listing = host.service_listing().unwrap();
+    assert!(
+        listing.services.iter().any(|s| s.name.as_str() == name),
+        "{:?}",
+        listing.unreadable
+    );
+    assert!(!listing.unreadable.contains(&name));
+    let services = host.services().unwrap();
+    assert!(services.iter().any(|s| s.name.as_str() == name));
+}
+
 fn wait_until(
     setup: WindowsSetup,
     name: &str,

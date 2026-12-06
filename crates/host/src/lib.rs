@@ -8,7 +8,7 @@ mod port;
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use port::{
     A2sInfo, DirEntry, EventSink, GameProcess, HostBackend, HostError, HostEvent, ScmState,
-    ServiceInfo, ServiceStatus, StartMode, Watch,
+    ServiceInfo, ServiceListing, ServiceStatus, StartMode, Watch,
 };
 pub mod private_file;
 pub mod sddl;

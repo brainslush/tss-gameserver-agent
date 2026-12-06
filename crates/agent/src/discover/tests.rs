@@ -20,6 +20,11 @@ fn dir(name: &str) -> PathBuf {
     PathBuf::from(format!(r"{BASE}\Servers\{name}"))
 }
 
+/// The profiles folders' parent.
+fn servers() -> PathBuf {
+    PathBuf::from(format!(r"{BASE}\Servers"))
+}
+
 struct Setup {
     config: tempfile::TempDir,
     host: MockHost,
@@ -37,6 +42,7 @@ impl Setup {
         .unwrap();
         let clock = Arc::new(ManualClock::new());
         let security = FakeSecurity::default();
+        security.set_path(&servers(), DEFAULT_DIR);
         for d in ["CombatProfile", "hc1", "hc2"] {
             security.set_path(&dir(d), DEFAULT_DIR);
         }
@@ -153,8 +159,112 @@ fn dry_run_sets_and_writes_nothing() {
     assert_eq!(s.discovered(), None);
     let (summary, rest) = report.lines.split_last().unwrap();
     assert_ne!(rest, &[] as &[String]);
-    assert!(rest.iter().all(|l| l.starts_with("would ")), "{rest:#?}");
+    assert!(
+        rest.iter()
+            .filter(|l| !["kept ", "warn: ", "skip "]
+                .iter()
+                .any(|p| l.starts_with(p)))
+            .all(|l| l.starts_with("would ")),
+        "{rest:#?}"
+    );
     assert!(!summary.starts_with("would "), "{summary}");
+}
+
+#[test]
+fn dry_run_prefixes_only_changes() {
+    let s = Setup::new();
+    // A deny ACE for the agent is kept, and HC2 outside the instance is a warning.
+    s.security.set_service(
+        "TSS-HC1",
+        &format!("{}(D;;WP;;;{})", super::fake::DEFAULT_SERVICE, sid()),
+    );
+    s.agent_toml(&fixture("config/agent.toml").replace(", \"TSS-HC2\"]", "]"));
+    let report = s.run(true);
+    assert!(
+        report.result.is_ok(),
+        "{:?} {:#?}",
+        report.result,
+        report.lines
+    );
+    assert!(
+        report
+            .lines
+            .iter()
+            .any(|l| l.starts_with("kept on TSS-HC1")),
+        "{:#?}",
+        report.lines
+    );
+    assert!(
+        report.lines.iter().any(|l| l.starts_with("warn: ")),
+        "{:#?}",
+        report.lines
+    );
+    assert!(
+        !report
+            .lines
+            .iter()
+            .any(|l| l.starts_with("would kept") || l.starts_with("would warn")),
+        "{:#?}",
+        report.lines
+    );
+    assert!(has(&report, "would grant TSS-HC1"), "{:#?}", report.lines);
+}
+
+#[test]
+fn discover_prints_unreadable_services_as_skipped() {
+    let s = Setup::new();
+    s.host
+        .set_unreadable_services(vec!["Broken One".to_owned(), "Broken Two".to_owned()]);
+    for dry_run in [true, false] {
+        let report = s.run(dry_run);
+        assert!(
+            report.result.is_ok(),
+            "{:?} {:#?}",
+            report.result,
+            report.lines
+        );
+        let line = report
+            .lines
+            .iter()
+            .find(|l| l.contains("Broken One"))
+            .unwrap_or_else(|| panic!("{:#?}", report.lines));
+        assert!(line.starts_with("skip "), "{line}");
+        assert!(line.contains("Broken Two"), "{line}");
+    }
+}
+
+#[test]
+fn missing_grandparent_refuses_before_any_change() {
+    let mut s = Setup::new();
+    let hc2 = &mut s.firedaemon.exports.get_mut("TSS-HC2").unwrap().0;
+    *hc2 = hc2.replace(r"-profiles=Servers\hc2", r"-profiles=Servers\gone\hc2");
+    let report = s.run(false);
+    let gone = dir("gone").display().to_string();
+    match &report.result {
+        Err(DiscoverError::Host(e)) => assert!(e.contains(&gone), "{e}"),
+        other => panic!("{other:?} {:#?}", report.lines),
+    }
+    assert_eq!(s.security.sets(), vec![]);
+    assert_eq!(
+        s.security.creates(),
+        vec![(
+            s.config.path().join("tmp"),
+            Some(super::TEMP_DIR_SDDL.to_owned())
+        )]
+    );
+    assert!(s.security.path(&dir("gone")).is_none());
+    assert_eq!(s.discovered(), None);
+    let dry = s.run(true);
+    assert!(
+        matches!(&dry.result, Err(DiscoverError::Host(e)) if e.contains(&gone)),
+        "{:?}",
+        dry.result
+    );
+    assert!(
+        !has(&dry, &format!("would create {gone}")),
+        "{:#?}",
+        dry.lines
+    );
 }
 
 #[test]
@@ -272,6 +382,7 @@ fn respelled_folder_is_not_revoked() {
 fn missing_profiles_folder_is_created() {
     let s = Setup::new();
     let missing = FakeSecurity::default();
+    missing.set_path(&servers(), DEFAULT_DIR);
     for d in ["CombatProfile", "hc1"] {
         missing.set_path(&dir(d), DEFAULT_DIR);
     }
@@ -283,7 +394,8 @@ fn missing_profiles_folder_is_created() {
     let report = s.run(true);
     assert!(
         has(&report, &format!("would create {hc2}")),
-        "{:#?}",
+        "{:?} {:#?}",
+        report.result,
         report.lines
     );
     assert!(s.security.path(&dir("hc2")).is_none());

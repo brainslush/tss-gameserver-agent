@@ -298,6 +298,30 @@ fn open_shared_refuses_a_junction() {
     ));
 }
 
+/// A file symlink opens without `FILE_FLAG_BACKUP_SEMANTICS` (a junction doesn't), so this
+/// reaches the reparse-attribute check.
+#[test]
+fn open_shared_refuses_a_file_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target.rpt");
+    fs::write(&target, b"abc").unwrap();
+    let link = dir.path().join("link.rpt");
+    if let Err(e) = std::os::windows::fs::symlink_file(&target, &link) {
+        // ERROR_PRIVILEGE_NOT_HELD: no developer mode and not elevated.
+        if e.raw_os_error() == Some(1314) {
+            eprintln!("skipped: creating a symlink needs a privilege this account lacks: {e}");
+            return;
+        }
+        panic!("symlink_file: {e}");
+    }
+    assert!(matches!(
+        WindowsHost::new().open_shared(&win(&link)),
+        Err(HostError::AccessDenied(_))
+    ));
+    // The target itself still opens.
+    WindowsHost::new().open_shared(&win(&target)).unwrap();
+}
+
 #[test]
 fn list_dir_reports_creation_time() {
     let dir = tempfile::tempdir().unwrap();

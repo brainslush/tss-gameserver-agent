@@ -8,7 +8,7 @@ use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
 use super::ffi;
 use crate::windows_rules::{service_error, service_status};
-use crate::{HostError, ServiceInfo, ServiceStatus};
+use crate::{HostError, ServiceInfo, ServiceListing, ServiceStatus};
 
 fn manager() -> Result<ServiceManager, HostError> {
     ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).map_err(
@@ -56,25 +56,32 @@ pub(super) fn status(service: &ServiceId) -> Result<ServiceStatus, HostError> {
     Ok(service_status(state, pid, config.start_type.to_raw()))
 }
 
-/// Every service whose config can be read; the others are left out (see the design).
-pub(super) fn services() -> Result<Vec<ServiceInfo>, HostError> {
+/// Every service, split into those whose name and config could be read and the raw names of
+/// the others.
+pub(super) fn service_listing() -> Result<ServiceListing, HostError> {
     let raw = ffi::enum_services().map_err(|e| HostError::Io(format!("service list: {e}")))?;
     let manager = manager()?;
-    Ok(raw
-        .into_iter()
-        .filter_map(|service| {
-            let name = ServiceId::try_from(service.name.as_str()).ok()?;
-            let config = manager
-                .open_service(&service.name, ServiceAccess::QUERY_CONFIG)
-                .and_then(|handle| handle.query_config())
-                .ok()?;
-            Some(ServiceInfo {
-                name,
-                status: service_status(service.state, service.pid, config.start_type.to_raw()),
-                path_name: config.executable_path.to_string_lossy().into_owned(),
-            })
-        })
-        .collect())
+    let mut listing = ServiceListing::default();
+    for service in raw {
+        let read = ServiceId::try_from(service.name.as_str())
+            .ok()
+            .and_then(|name| {
+                let config = manager
+                    .open_service(&service.name, ServiceAccess::QUERY_CONFIG)
+                    .and_then(|handle| handle.query_config())
+                    .ok()?;
+                Some(ServiceInfo {
+                    name,
+                    status: service_status(service.state, service.pid, config.start_type.to_raw()),
+                    path_name: config.executable_path.to_string_lossy().into_owned(),
+                })
+            });
+        match read {
+            Some(info) => listing.services.push(info),
+            None => listing.unreadable.push(service.name),
+        }
+    }
+    Ok(listing)
 }
 
 pub(super) fn start(service: &ServiceId) -> Result<(), HostError> {

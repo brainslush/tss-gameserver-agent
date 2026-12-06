@@ -20,7 +20,7 @@ use agent_protocol::ServiceId;
 
 use crate::{
     A2sInfo, Clock, DirEntry, EventSink, GameProcess, HostBackend, HostError, HostEvent, ScmState,
-    ServiceInfo, ServiceStatus, StartMode, Watch,
+    ServiceInfo, ServiceListing, ServiceStatus, StartMode, Watch,
 };
 use files::{Data, Files};
 use rpt::Script;
@@ -59,6 +59,8 @@ struct State {
     failing_reads: BTreeMap<ServiceId, u32>,
     /// Whether game start times are unreadable (as for an unprivileged account).
     hide_start_times: bool,
+    /// Services whose name or config can't be read, by raw name.
+    unreadable: Vec<String>,
 }
 
 /// The host's UTC offset in seconds at a time.
@@ -264,6 +266,7 @@ impl MockHost {
                 zone,
                 failing_reads: BTreeMap::new(),
                 hide_start_times: false,
+                unreadable: Vec::new(),
             }),
         })))
     }
@@ -333,6 +336,11 @@ impl MockHost {
         self.lock().hide_start_times = hide;
     }
 
+    /// From now on, `service_listing` reports these services as unreadable.
+    pub fn set_unreadable_services(&self, names: Vec<String>) {
+        self.lock().unreadable = names;
+    }
+
     /// What the next starts of `service` do (unknown services are ignored).
     pub fn set_start_behavior(&self, service: &ServiceId, behavior: StartBehavior) {
         if let Ok(s) = self.lock().service(service) {
@@ -360,6 +368,14 @@ impl HostBackend for MockHost {
 
     fn services(&self) -> Result<Vec<ServiceInfo>, HostError> {
         Ok(self.lock().services.iter().map(Service::info).collect())
+    }
+
+    fn service_listing(&self) -> Result<ServiceListing, HostError> {
+        let state = self.lock();
+        Ok(ServiceListing {
+            services: state.services.iter().map(Service::info).collect(),
+            unreadable: state.unreadable.clone(),
+        })
     }
 
     fn status(&self, service: &ServiceId) -> Result<ServiceStatus, HostError> {
