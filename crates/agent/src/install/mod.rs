@@ -36,9 +36,16 @@ pub const SERVICE_DACL: &str = "D:(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x20085;;;IU)";
 pub const TRUSTED_INSTALLER: &str =
     "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
 
-/// Who may write to the program dir: Administrators, SYSTEM, `TrustedInstaller` and the
-/// creator-owner placeholder (inherit-only; it stands for the creator, an administrator).
+/// Who may write to the program dir before install creates anything in it: Administrators,
+/// SYSTEM, `TrustedInstaller` and the creator-owner placeholder (it becomes the creator, an
+/// administrator).
 const PROGRAM_DIR_WRITERS: [&str; 4] = ["BA", "SY", TRUSTED_INSTALLER, "CO"];
+
+/// Who may write to, or own, the program dir and the binary as they end up.
+const BINARY_WRITERS: [&str; 3] = ["BA", "SY", TRUSTED_INSTALLER];
+
+/// Administrators and SYSTEM, as aliases and as SIDs.
+const ADMINS: [&str; 4] = ["BA", "SY", "S-1-5-32-544", "S-1-5-18"];
 
 /// How long `install` waits for the running service to stop.
 pub const STOP_WAIT: Duration = Duration::from_secs(60);
@@ -100,9 +107,7 @@ impl fmt::Display for InstallError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotElevated => f.write_str("not elevated"),
-            Self::Step { step, message } => {
-                write!(f, "{step}: {message}; nothing after it was changed")
-            }
+            Self::Step { step, message } => write!(f, "{step}: {message}"),
         }
     }
 }
@@ -152,8 +157,11 @@ fn run<S: Security, P: ServiceSetup>(
         .query(SERVICE_NAME)
         .map_err(|e| format!("can't read service {SERVICE_NAME}: {e}"))
         .map_err(fail("stop"))?;
+    let stopped = installed
+        .as_ref()
+        .is_some_and(|s| s.state != ScmState::Stopped);
     let was_running = match &installed {
-        Some(service) if service.state != ScmState::Stopped => {
+        Some(service) if stopped => {
             env.setup
                 .stop(SERVICE_NAME, STOP_WAIT)
                 .map_err(|e| stop_error(&e))
@@ -164,6 +172,25 @@ fn run<S: Security, P: ServiceSetup>(
         _ => false,
     };
 
+    after_stop(env, installed.is_some(), was_running, lines).map_err(|e| match e {
+        InstallError::Step { step, message } if stopped => InstallError::Step {
+            step,
+            message: format!(
+                "{message}; {SERVICE_NAME} was stopped by install and is not running, rerun \
+                 install to finish and start it"
+            ),
+        },
+        e => e,
+    })
+}
+
+/// The steps after `stop`: binary, service, service permissions, start.
+fn after_stop<S: Security, P: ServiceSetup>(
+    env: &Env<'_, S, P>,
+    exists: bool,
+    was_running: bool,
+    lines: &mut Vec<String>,
+) -> Result<(), InstallError> {
     let target = binary(env, lines).map_err(fail("binary"))?;
 
     let spec = ServiceSpec {
@@ -172,7 +199,7 @@ fn run<S: Security, P: ServiceSetup>(
         display_name: DISPLAY_NAME.to_owned(),
         description: DESCRIPTION.to_owned(),
     };
-    if installed.is_some() {
+    if exists {
         env.setup
             .update(SERVICE_NAME, &spec)
             .map_err(|e| format!("can't update service {SERVICE_NAME}: {e}"))
@@ -201,7 +228,7 @@ fn run<S: Security, P: ServiceSetup>(
             .map_err(|e| format!("can't start {SERVICE_NAME}: {e}"))
             .map_err(fail("start"))?;
         lines.push(format!("started {SERVICE_NAME}"));
-    } else if installed.is_some() {
+    } else if exists {
         lines.push(format!("{SERVICE_NAME} was not running; not started"));
     } else {
         next_steps(env, lines);
@@ -250,9 +277,21 @@ fn config_dir<S: Security, P: ServiceSetup>(
     lines: &mut Vec<String>,
 ) -> Result<(), String> {
     let dir = env.config_dir;
-    protected_dir(env.security, dir, &config_dir_dacl(sid), lines)?;
-    protected_dir(env.security, &dir.join(LOG_DIR), &logs_dacl(sid), lines)?;
+    let logs = dir.join(LOG_DIR);
     let audit = dir.join(AUDIT_FILE);
+    // A non-admin owner could undo the DACLs set below, so check before changing anything.
+    for path in [dir, logs.as_path(), audit.as_path()] {
+        if let Some(owner) = owner_of(env.security, path)?
+            && !ADMINS.iter().any(|a| a.eq_ignore_ascii_case(&owner))
+        {
+            return Err(format!(
+                "{} is owned by a non-admin; delete it and rerun install",
+                path.display()
+            ));
+        }
+    }
+    protected_dir(env.security, dir, &config_dir_dacl(sid), lines)?;
+    protected_dir(env.security, &logs, &logs_dacl(sid), lines)?;
     match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -263,6 +302,50 @@ fn config_dir<S: Security, P: ServiceSetup>(
         Err(e) => return Err(format!("can't create {}: {e}", audit.display())),
     }
     set_dacl(env.security, &audit, &audit_dacl(sid), lines)
+}
+
+/// The owner of `path` (as SDDL writes it), or `None` if it doesn't exist.
+fn owner_of(security: &impl Security, path: &Path) -> Result<Option<String>, String> {
+    let sd = security
+        .path_security(path)
+        .map_err(|e| format!("can't read the owner of {}: {e}", path.display()))?;
+    Ok(sd.map(|sd| {
+        let rest = sd.strip_prefix("O:").unwrap_or("");
+        let end = ["G:", "D:", "S:"]
+            .iter()
+            .filter_map(|section| rest.find(section))
+            .min()
+            .unwrap_or(rest.len());
+        rest[..end].to_owned()
+    }))
+}
+
+/// Checks what `path` ended up with: only Administrators, SYSTEM and `TrustedInstaller` may
+/// write it, and one of them owns it.
+fn verify(security: &impl Security, path: &Path) -> Result<(), String> {
+    let owner = owner_of(security, path)?.ok_or_else(|| format!("{} is gone", path.display()))?;
+    let owners = [&ADMINS[..], &[TRUSTED_INSTALLER]].concat();
+    if !owners.iter().any(|a| a.eq_ignore_ascii_case(&owner)) {
+        return Err(format!(
+            "{} is owned by {}; only Administrators, SYSTEM or TrustedInstaller may own it",
+            path.display(),
+            if owner.is_empty() { "nobody" } else { &owner }
+        ));
+    }
+    let dacl = security
+        .path_dacl(path)
+        .map_err(|e| format!("can't read the permissions of {}: {e}", path.display()))?
+        .ok_or_else(|| format!("{} is gone", path.display()))?;
+    let writers = writers_outside(&dacl, &BINARY_WRITERS);
+    if !writers.is_empty() {
+        return Err(format!(
+            "{} can be changed by {}; only Administrators, SYSTEM and TrustedInstaller may \
+             write there",
+            path.display(),
+            writers.join(", ")
+        ));
+    }
+    Ok(())
 }
 
 fn protected_dir(
@@ -336,8 +419,21 @@ fn binary<S: Security, P: ServiceSetup>(
             .map_err(|e| format!("can't create {}: {e}", dir.display()))?;
         lines.push(format!("created {}", dir.display()));
     }
+    // What the dir really got (inherited ACEs included) decides, not the check above.
+    let created = |e: String| {
+        if exists {
+            e
+        } else {
+            format!(
+                "{e}; {} was created by install and left in place",
+                dir.display()
+            )
+        }
+    };
+    verify(env.security, dir).map_err(created)?;
     let target = dir.join(BINARY_NAME);
     if same_file(env.exe, &target) {
+        verify(env.security, &target)?;
         lines.push(format!(
             "{} is the running binary; not copied",
             target.display()
@@ -354,6 +450,10 @@ fn binary<S: Security, P: ServiceSetup>(
     std::fs::copy(env.exe, &new).map_err(|e| {
         let _ = std::fs::remove_file(&new);
         format!("can't copy {} to {}: {e}", env.exe.display(), new.display())
+    })?;
+    verify(env.security, &new).map_err(|e| {
+        let _ = std::fs::remove_file(&new);
+        created(format!("{e}; {} was removed", new.display()))
     })?;
     std::fs::rename(&new, &target).map_err(|e| {
         let _ = std::fs::remove_file(&new);

@@ -73,9 +73,12 @@ impl Host {
         std::fs::create_dir(&program_files).unwrap();
         let security = FakeSecurity::default();
         security.set_path(&program_files, &program_files_dacl());
+        let config_dir = tmp.path().join("config");
+        // The fake sets a DACL only on a path it knows: the audit file install creates.
+        security.set_path(&config_dir.join(AUDIT_FILE), INHERITED_DACL);
         Self {
             program_dir: program_files.join("tss-gameserver-agent"),
-            config_dir: tmp.path().join("config"),
+            config_dir,
             _tmp: tmp,
             security,
             setup: FakeSetup::default(),
@@ -792,4 +795,116 @@ fn uninstall_stop_timeout_deletes_nothing() {
     assert_eq!(h.setup.state(SERVICE_NAME), Some(ScmState::Running));
     assert!(h.target().is_file());
     assert_eq!(h.security.changes(), []);
+}
+
+fn message(report: &Report) -> String {
+    report.result.as_ref().unwrap_err().to_string()
+}
+
+const USER: &str = "S-1-5-21-1-2-3-1001";
+
+#[test]
+fn inherit_only_writer_on_files_refuses() {
+    // Users may write every file created in the program dir, though not the dir itself.
+    let h = Host::new();
+    h.installed(ScmState::Stopped);
+    h.security.set_path(
+        &h.program_dir,
+        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OIIO;FA;;;BU)",
+    );
+    let report = h.install();
+    assert_eq!(step(&report), Some("binary"), "{report:?}");
+    assert!(message(&report).contains("BU"), "{}", message(&report));
+    assert_eq!(std::fs::read(h.target()).unwrap(), b"old build");
+    assert!(!h.new_file().exists());
+    assert_eq!(h.setup.calls(), []);
+}
+
+#[test]
+fn inherit_only_writer_on_program_files_refuses() {
+    // Program Files grants users write on whatever is created in it.
+    let h = Host::new();
+    h.security.set_path(
+        &h.program_files,
+        "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;OICIIO;GA;;;BU)",
+    );
+    let report = h.install();
+    assert_eq!(step(&report), Some("binary"), "{report:?}");
+    let message = message(&report);
+    assert!(message.contains("BU"), "{message}");
+    // The dir was created, and is left; the message says so.
+    assert!(h.program_dir.is_dir());
+    assert!(message.contains("left in place"), "{message}");
+    assert!(!h.target().exists());
+    assert!(!h.new_file().exists());
+    assert_eq!(h.setup.calls(), []);
+}
+
+#[test]
+fn non_admin_owned_program_dir_refuses() {
+    let h = Host::new();
+    h.installed(ScmState::Stopped);
+    h.security.set_owner(&h.program_dir, USER);
+    let report = h.install();
+    assert_eq!(step(&report), Some("binary"), "{report:?}");
+    assert!(message(&report).contains(USER), "{}", message(&report));
+    assert_eq!(std::fs::read(h.target()).unwrap(), b"old build");
+    assert!(!h.new_file().exists());
+    assert_eq!(h.setup.calls(), []);
+}
+
+#[test]
+fn non_admin_owned_config_dir_refuses_before_any_change() {
+    for owner in ["BU", USER] {
+        let h = Host::new();
+        std::fs::create_dir(&h.config_dir).unwrap();
+        h.security.set_path(&h.config_dir, &config_dacl());
+        h.security.set_owner(&h.config_dir, owner);
+        let report = h.install();
+        assert_eq!(step(&report), Some("config dir"), "{owner}: {report:?}");
+        let message = message(&report);
+        assert!(
+            message.contains(&h.config_dir.display().to_string())
+                && message.contains("owned by a non-admin; delete it and rerun install"),
+            "{message}"
+        );
+        assert_eq!(h.security.changes(), [], "{owner}");
+        assert!(!h.config_dir.join(KEY_FILE).exists());
+    }
+
+    // The same for logs\ and the audit file.
+    for name in [LOG_DIR, AUDIT_FILE] {
+        let h = Host::new();
+        std::fs::create_dir(&h.config_dir).unwrap();
+        h.security.set_path(&h.config_dir, &config_dacl());
+        let path = h.config_dir.join(name);
+        h.security.set_path(&path, &config_dacl());
+        h.security.set_owner(&path, USER);
+        let report = h.install();
+        assert_eq!(step(&report), Some("config dir"), "{name}: {report:?}");
+        assert!(message(&report).contains(&path.display().to_string()));
+        assert_eq!(h.security.changes(), [], "{name}");
+    }
+}
+
+#[test]
+fn failure_after_stop_says_the_service_is_stopped() {
+    let h = Host::new();
+    h.installed(ScmState::Running);
+    h.security.set_path(
+        &h.program_dir,
+        "D:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;0x1301bf;;;BU)",
+    );
+    let report = h.install();
+    assert_eq!(step(&report), Some("binary"), "{report:?}");
+    let message = message(&report);
+    assert!(
+        message.contains("stopped") && message.contains("not running"),
+        "{message}"
+    );
+    assert!(
+        !message.contains("nothing after it was changed"),
+        "{message}"
+    );
+    assert_eq!(h.setup.state(SERVICE_NAME), Some(ScmState::Stopped));
 }

@@ -1,9 +1,11 @@
 //! An in-memory [`Security`] for tests: DACLs by service and by path (case-insensitive, as on
 //! Windows), recording every change. `create_dir` also creates the directory on disk, so files
-//! can be written into it; a file on disk takes a DACL even if none was set before.
+//! can be written into it. A path on disk under a known directory, with no DACL set, has the
+//! DACL it would inherit (see [`inherit`]); `create_dir` without a descriptor records that.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -139,6 +141,50 @@ impl Default for FakeSecurity {
     }
 }
 
+/// The DACL a new file (or directory, `dir`) owned by `owner` inherits from its parent's
+/// DACL, by the Windows rules: `OI` ACEs reach files, `CI` ones directories; `IO` makes an
+/// ACE apply only to children; `NP` stops it after one level; `CO` (creator owner) becomes
+/// the owner on the object itself. Rights are kept as written.
+pub fn inherit(parent: &str, dir: bool, owner: &str) -> String {
+    let body = parent.strip_prefix("D:").unwrap_or(parent);
+    let mut out = String::from("D:AI");
+    for ace in body.split('(').skip(1).filter_map(|a| a.strip_suffix(')')) {
+        let f: Vec<&str> = ace.split(';').collect();
+        let [kind, flags, rights, object, inherit_object, sid] = f[..] else {
+            continue;
+        };
+        let has =
+            |code: &str| (0..flags.len() / 2).any(|i| flags.get(i * 2..i * 2 + 2) == Some(code));
+        let (oi, ci, np) = (has("OI"), has("CI"), has("NP"));
+        let mut push = |flags: &str, sid: &str| {
+            let _ = write!(
+                out,
+                "({kind};{flags};{rights};{object};{inherit_object};{sid})"
+            );
+        };
+        let own = if sid == "CO" { owner } else { sid };
+        if !dir {
+            if oi {
+                push("ID", own);
+            }
+            continue;
+        }
+        if ci {
+            if np {
+                push("ID", own);
+            } else if sid == "CO" {
+                push("ID", own);
+                push(if oi { "OICIIOID" } else { "CIIOID" }, "CO");
+            } else {
+                push(if oi { "OICIID" } else { "CIID" }, sid);
+            }
+        } else if oi && !np {
+            push("OIIOID", sid);
+        }
+    }
+    out
+}
+
 fn key(path: &Path) -> String {
     path.to_string_lossy().to_ascii_lowercase()
 }
@@ -188,6 +234,28 @@ impl FakeSecurity {
             .collect()
     }
 
+    /// The owner of `path`: as set, or `BA`.
+    fn owner(&self, path: &Path) -> String {
+        self.owners
+            .borrow()
+            .get(&key(path))
+            .cloned()
+            .unwrap_or_else(|| "BA".to_owned())
+    }
+
+    /// The DACL of `path`: as set; else, for a path on disk whose parent has one, what it
+    /// inherits from that parent.
+    fn effective(&self, path: &Path) -> Option<String> {
+        if let Some(dacl) = self.path(path) {
+            return Some(dacl);
+        }
+        if !path.exists() {
+            return None;
+        }
+        let parent = self.effective(path.parent()?)?;
+        Some(inherit(&parent, path.is_dir(), &self.owner(path)))
+    }
+
     fn record(&self, change: Change) -> io::Result<()> {
         if self
             .fail_after
@@ -217,22 +285,16 @@ impl Security for FakeSecurity {
     }
 
     fn path_dacl(&self, path: &Path) -> io::Result<Option<String>> {
-        Ok(self.path(path))
+        Ok(self.effective(path))
     }
 
     fn path_security(&self, path: &Path) -> io::Result<Option<String>> {
-        let owner = self
-            .owners
-            .borrow()
-            .get(&key(path))
-            .cloned()
-            .unwrap_or_else(|| "BA".to_owned());
-        Ok(self.path(path).map(|dacl| format!("O:{owner}{dacl}")))
+        let owner = self.owner(path);
+        Ok(self.effective(path).map(|dacl| format!("O:{owner}{dacl}")))
     }
 
     fn set_path_dacl(&self, path: &Path, dacl: &str) -> io::Result<()> {
-        // A path is known when its DACL was set, or when it is a real file on disk.
-        if self.path(path).is_none() && !(path.is_absolute() && path.exists()) {
+        if self.path(path).is_none() {
             return Err(io::Error::from(io::ErrorKind::NotFound));
         }
         self.record(Change::Path(path.to_owned(), dacl.to_owned()))?;
@@ -248,7 +310,11 @@ impl Security for FakeSecurity {
         if path.is_absolute() {
             std::fs::create_dir_all(path)?;
         }
-        let sddl = sddl.unwrap_or(DEFAULT_DIR);
+        let inherited = match sddl {
+            None => self.effective(path),
+            Some(_) => None,
+        };
+        let sddl = sddl.or(inherited.as_deref()).unwrap_or(DEFAULT_DIR);
         // A descriptor with an owner (`O:…D:…`): keep the owner apart, as Windows does.
         match sddl.strip_prefix("O:").and_then(|s| s.split_once("D:")) {
             Some((owner, dacl)) => {
