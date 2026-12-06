@@ -1,18 +1,24 @@
-//! `install` end to end with the fake security, the fake service setup and temp dirs.
+//! `install` and `uninstall` end to end with the fake security, the fake service setup, the
+//! mock host and temp dirs.
 #![allow(clippy::unwrap_used, reason = "tests")]
 
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
+use agent_core::config::DISCOVERED_FILE;
+use agent_host::mock::MockHost;
 use agent_host::service_sid::service_sid;
-use agent_host::{SERVICE_NAME, ScmState};
+use agent_host::{ManualClock, SERVICE_NAME, ScmState};
 
 use super::fake::{Call, FakeSetup};
-use super::{Env, InstallError, Report, install};
+use super::{Env, InstallError, Report, install, uninstall};
 use crate::audit::AUDIT_FILE;
-use crate::discover::fake::{Change, FakeSecurity};
+use crate::discover::fake::{
+    BASE, Change, DEFAULT_DIR, FakeFireDaemon, FakeSecurity, files, fixture, reader,
+};
 use crate::key::KEY_FILE;
 use crate::logging::LOG_DIR;
 
@@ -53,6 +59,7 @@ struct Host {
     program_files: PathBuf,
     program_dir: PathBuf,
     config_dir: PathBuf,
+    mock: MockHost,
 }
 
 impl Host {
@@ -74,6 +81,7 @@ impl Host {
             setup: FakeSetup::default(),
             exe,
             program_files,
+            mock: MockHost::new(Arc::new(ManualClock::new())).unwrap(),
         }
     }
 
@@ -107,7 +115,65 @@ impl Host {
     fn install(&self) -> Report {
         self.install_with(&self.exe, None)
     }
+
+    fn uninstall_with(&self, exe: &Path, purge: bool, dry_run: bool) -> Report {
+        uninstall(
+            &Env {
+                security: &self.security,
+                setup: &self.setup,
+                exe,
+                program_dir: &self.program_dir,
+                config_dir: &self.config_dir,
+                config_dir_arg: None,
+            },
+            &self.mock,
+            purge,
+            dry_run,
+        )
+    }
+
+    fn uninstall(&self, purge: bool, dry_run: bool) -> Report {
+        self.uninstall_with(&self.exe, purge, dry_run)
+    }
+
+    /// Installs, then runs `discover` for the fixtures' services, so their DACLs and
+    /// folders carry the agent's grants and `discovered.toml` lists them.
+    fn installed_and_discovered(&self) {
+        let report = self.install();
+        assert!(report.result.is_ok(), "{report:?}");
+        for d in ["CombatProfile", "hc1", "hc2"] {
+            self.security.set_path(&profiles(d), DEFAULT_DIR);
+        }
+        std::fs::write(
+            self.config_dir.join("agent.toml"),
+            fixture("config/agent.toml"),
+        )
+        .unwrap();
+        let files = files();
+        let read = reader(&files);
+        let report = crate::discover::run(
+            &crate::discover::Env {
+                host: &self.mock,
+                security: &self.security,
+                firedaemon: &FakeFireDaemon::fixtures(),
+                read: &read,
+                config_dir: &self.config_dir,
+                now: SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_000_000),
+            },
+            false,
+        );
+        assert!(report.result.is_ok(), "{report:?}");
+        assert!(self.config_dir.join(DISCOVERED_FILE).is_file());
+    }
 }
+
+fn profiles(name: &str) -> PathBuf {
+    PathBuf::from(format!(r"{BASE}\Servers\{name}"))
+}
+
+/// The services `discover` grants on the fixtures.
+const GRANTED: [&str; 3] = ["TSS Combat Server", "TSS-HC1", "TSS-HC2"];
+const FOLDERS: [&str; 3] = ["CombatProfile", "hc1", "hc2"];
 
 fn has(report: &Report, text: &str) -> bool {
     report.lines.iter().any(|l| l.contains(text))
@@ -371,4 +437,359 @@ fn config_dir_arg_is_recorded() {
     assert_eq!(spec.args, want);
     // The next steps name the same config dir.
     assert!(has(&report, &h.config_dir.display().to_string()));
+}
+
+// ---- uninstall ----
+
+/// Every DACL `discover` grants on: the services', then the folders'.
+fn granted_dacls(security: &FakeSecurity) -> Vec<String> {
+    GRANTED
+        .iter()
+        .map(|s| security.service(s).unwrap())
+        .chain(FOLDERS.iter().map(|d| security.path(&profiles(d)).unwrap()))
+        .collect()
+}
+
+/// A DACL's flags part and its ACEs, each as written.
+fn split_aces(dacl: &str) -> (String, Vec<String>) {
+    let body = dacl.strip_prefix("D:").unwrap();
+    let at = body.find('(').unwrap_or(body.len());
+    let (flags, list) = body.split_at(at);
+    let aces = list
+        .split_inclusive(')')
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    assert_eq!(aces.concat(), list);
+    (flags.to_owned(), aces)
+}
+
+/// An explicit plain allow ACE for the agent's account: what `discover` grants.
+fn is_agent_grant(ace: &str) -> bool {
+    let fields: Vec<&str> = ace.trim_matches(['(', ')']).split(';').collect();
+    fields[0] == "A" && fields[5].eq_ignore_ascii_case(&sid()) && !fields[1].contains("ID")
+}
+
+fn has_agent_grant(dacl: &str) -> bool {
+    split_aces(dacl).1.iter().any(|a| is_agent_grant(a))
+}
+
+#[test]
+fn uninstall_not_elevated_refuses_and_changes_nothing() {
+    let mut h = Host::new();
+    h.installed_and_discovered();
+    let changes = h.security.changes();
+    let calls = h.setup.calls();
+    h.security.elevated = false;
+    let report = h.uninstall(true, false);
+    assert!(matches!(report.result, Err(InstallError::NotElevated)));
+    assert!(has(&report, "elevated"));
+    assert_eq!(h.security.changes(), changes);
+    assert_eq!(h.setup.calls(), calls);
+    assert!(h.program_dir.exists());
+    assert!(h.config_dir.exists());
+}
+
+#[test]
+fn uninstall_keeps_config_and_grants() {
+    let h = Host::new();
+    h.installed_and_discovered();
+    let key = std::fs::read(h.config_dir.join(KEY_FILE)).unwrap();
+    let discovered = std::fs::read(h.config_dir.join(DISCOVERED_FILE)).unwrap();
+    let changes = h.security.changes();
+    let dacls = granted_dacls(&h.security);
+    let before = h.setup.calls().len();
+
+    let report = h.uninstall(false, false);
+    assert!(report.result.is_ok(), "{report:?}");
+
+    let calls = h.setup.calls();
+    assert!(
+        matches!(&calls[before..], [Call::Stop(n1, wait), Call::Delete(n2)]
+            if *wait == Duration::from_secs(60) && n1 == SERVICE_NAME && n2 == SERVICE_NAME),
+        "{calls:?}"
+    );
+    assert_eq!(h.setup.state(SERVICE_NAME), None);
+    assert!(!h.program_dir.exists());
+    assert!(h.program_files.is_dir());
+    // The config dir, the key and the grants are as they were.
+    assert_eq!(std::fs::read(h.config_dir.join(KEY_FILE)).unwrap(), key);
+    assert_eq!(
+        std::fs::read(h.config_dir.join(DISCOVERED_FILE)).unwrap(),
+        discovered
+    );
+    assert_eq!(h.security.changes(), changes);
+    assert_eq!(granted_dacls(&h.security), dacls);
+    assert!(
+        granted_dacls(&h.security)
+            .iter()
+            .all(|d| has_agent_grant(d))
+    );
+    for text in [
+        "kept",
+        "key",
+        "--purge",
+        &h.config_dir.display().to_string(),
+    ] {
+        assert!(has(&report, text), "{text}: {:?}", report.lines);
+    }
+}
+
+#[test]
+fn uninstall_twice_is_fine() {
+    let h = Host::new();
+    h.installed_and_discovered();
+    let first = h.uninstall(false, false);
+    assert!(first.result.is_ok(), "{first:?}");
+    let second = h.uninstall(false, false);
+    assert!(second.result.is_ok(), "{second:?}");
+    assert!(has(&second, "not installed"), "{:?}", second.lines);
+    assert!(!h.program_dir.exists());
+    assert!(h.config_dir.exists());
+
+    // And with --purge, twice.
+    let first = h.uninstall(true, false);
+    assert!(first.result.is_ok(), "{first:?}");
+    assert!(!h.config_dir.exists());
+    let second = h.uninstall(true, false);
+    assert!(second.result.is_ok(), "{second:?}");
+    assert!(!h.config_dir.exists());
+}
+
+#[test]
+fn purge_revokes_then_deletes_config() {
+    let h = Host::new();
+    // Other ACEs the revocation must leave byte for byte: a deny for everyone, another
+    // service's account, a user, the agent's own deny (not a grant), inherited ones.
+    h.security.set_service(
+        "TSS-HC1",
+        "D:(D;;WP;;;WD)(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)\
+         (A;;0x14;;;S-1-5-80-1-2-3-4-5)(A;;CCLCSWLOCRRC;;;IU)",
+    );
+    h.installed_and_discovered();
+    h.security.set_path(
+        &profiles("hc1"),
+        &format!(
+            "D:PAI(D;OICI;WD;;;{})(A;OICI;0x120089;;;{})(A;OICI;FA;;;SY)\
+             (A;OICI;0x1301bf;;;S-1-5-21-1-2-3-1001)(A;OICIID;FA;;;BA)",
+            sid(),
+            sid()
+        ),
+    );
+    let before = granted_dacls(&h.security);
+    assert!(before.iter().all(|d| has_agent_grant(d)), "{before:#?}");
+    let changes = h.security.changes().len();
+
+    let report = h.uninstall(true, false);
+    assert!(report.result.is_ok(), "{report:?}");
+
+    // One change per DACL, the services first, and only the agent's grants are gone.
+    let made = &h.security.changes()[changes..];
+    assert_eq!(made.len(), GRANTED.len() + FOLDERS.len(), "{made:#?}");
+    assert!(
+        made[..GRANTED.len()]
+            .iter()
+            .all(|c| matches!(c, Change::Service(..)))
+    );
+    assert!(
+        made[GRANTED.len()..]
+            .iter()
+            .all(|c| matches!(c, Change::Path(..)))
+    );
+    let after = granted_dacls(&h.security);
+    for (old, new) in before.iter().zip(&after) {
+        let (old_flags, old_aces) = split_aces(old);
+        let (new_flags, new_aces) = split_aces(new);
+        assert_eq!(new_flags, old_flags, "{old} → {new}");
+        let expected: Vec<String> = old_aces
+            .into_iter()
+            .filter(|a| !is_agent_grant(a))
+            .collect();
+        assert_eq!(new_aces, expected, "{old} → {new}");
+        assert!(!has_agent_grant(new), "{new}");
+    }
+    // The agent's deny stays: it isn't a grant.
+    assert!(after[GRANTED.len() + 1].contains(&format!("(D;OICI;WD;;;{})", sid())));
+    // Nothing else was touched: the agent's own service is gone, others never granted.
+    assert!(h.security.service("ASG-HC1").is_none());
+
+    assert!(!h.config_dir.exists());
+    assert!(!h.program_dir.exists());
+    assert_eq!(h.setup.state(SERVICE_NAME), None);
+    for s in GRANTED {
+        assert!(
+            has(&report, &format!("revoke {s}")),
+            "{s}: {:?}",
+            report.lines
+        );
+    }
+    assert!(has(
+        &report,
+        &format!("revoke {}", profiles("hc1").display())
+    ));
+    assert!(has(&report, &format!("deleted {}", h.config_dir.display())));
+}
+
+#[test]
+fn purge_without_baseline_revokes_services() {
+    let h = Host::new();
+    h.installed_and_discovered();
+    std::fs::remove_file(h.config_dir.join(DISCOVERED_FILE)).unwrap();
+    let report = h.uninstall(true, false);
+    assert!(report.result.is_ok(), "{report:?}");
+    assert!(has(
+        &report,
+        "discovered.toml missing or unreadable: folder permissions not checked"
+    ));
+    for s in GRANTED {
+        assert!(!has_agent_grant(&h.security.service(s).unwrap()), "{s}");
+    }
+    // The folders weren't found, so they keep their grants.
+    for d in FOLDERS {
+        assert!(
+            has_agent_grant(&h.security.path(&profiles(d)).unwrap()),
+            "{d}"
+        );
+    }
+    assert!(!h.config_dir.exists());
+
+    // An unreadable one is the same.
+    let h = Host::new();
+    h.installed_and_discovered();
+    std::fs::write(h.config_dir.join(DISCOVERED_FILE), "not = [toml").unwrap();
+    let report = h.uninstall(true, false);
+    assert!(report.result.is_ok(), "{report:?}");
+    assert!(has(
+        &report,
+        "discovered.toml missing or unreadable: folder permissions not checked"
+    ));
+    for s in GRANTED {
+        assert!(!has_agent_grant(&h.security.service(s).unwrap()), "{s}");
+    }
+}
+
+#[test]
+fn purge_failure_keeps_config_dir() {
+    let mut h = Host::new();
+    h.installed_and_discovered();
+    // The services are revoked first; the first folder's change fails.
+    h.security.fail_after = Some(h.security.changes().len() + GRANTED.len());
+    let report = h.uninstall(true, false);
+    assert_eq!(step(&report), Some("revoke"), "{report:?}");
+    assert!(h.config_dir.is_dir());
+    assert!(h.config_dir.join(DISCOVERED_FILE).is_file());
+    assert!(h.config_dir.join(KEY_FILE).is_file());
+    let failed: Vec<_> = report
+        .lines
+        .iter()
+        .filter(|l| l.starts_with("failed: "))
+        .collect();
+    assert_eq!(failed.len(), 1, "{:?}", report.lines);
+    assert!(failed[0].contains(&profiles("CombatProfile").display().to_string()));
+    let not_applied: Vec<_> = report
+        .lines
+        .iter()
+        .filter(|l| l.starts_with("not applied: "))
+        .collect();
+    for d in ["hc1", "hc2"] {
+        let line = format!("not applied: revoke {}", profiles(d).display());
+        assert!(
+            not_applied.iter().any(|l| **l == line),
+            "{line}: {:?}",
+            report.lines
+        );
+    }
+    assert!(
+        not_applied
+            .iter()
+            .any(|l| l.contains(&h.config_dir.display().to_string())),
+        "{:?}",
+        report.lines
+    );
+    // A rerun, once it works, finishes the job.
+    h.security.fail_after = None;
+    let report = h.uninstall(true, false);
+    assert!(report.result.is_ok(), "{report:?}");
+    assert!(!h.config_dir.exists());
+    for d in FOLDERS {
+        assert!(
+            !has_agent_grant(&h.security.path(&profiles(d)).unwrap()),
+            "{d}"
+        );
+    }
+}
+
+#[test]
+fn purge_dry_run_changes_nothing() {
+    let h = Host::new();
+    h.installed_and_discovered();
+    let changes = h.security.changes();
+    let calls = h.setup.calls();
+    let dacls = granted_dacls(&h.security);
+    let report = h.uninstall(true, true);
+    assert!(report.result.is_ok(), "{report:?}");
+    assert_eq!(h.security.changes(), changes);
+    assert_eq!(h.setup.calls(), calls);
+    assert_eq!(granted_dacls(&h.security), dacls);
+    assert_eq!(h.setup.state(SERVICE_NAME), Some(ScmState::Stopped));
+    assert!(h.program_dir.join("tss-gameserver-agent.exe").is_file());
+    assert!(h.config_dir.join(DISCOVERED_FILE).is_file());
+    assert_ne!(report.lines, [] as [String; 0]);
+    assert!(
+        report.lines.iter().all(|l| l.starts_with("would ")),
+        "{:#?}",
+        report.lines
+    );
+    for s in GRANTED {
+        assert!(has(&report, &format!("would revoke {s}")), "{s}");
+    }
+    assert!(has(
+        &report,
+        &format!("would delete {}", h.config_dir.display())
+    ));
+}
+
+#[test]
+fn uninstall_from_program_dir_renames_running_binary() {
+    let h = Host::new();
+    let report = h.install();
+    assert!(report.result.is_ok(), "{report:?}");
+    std::fs::write(h.program_dir.join("notes.txt"), b"x").unwrap();
+    std::fs::create_dir(h.program_dir.join("sub")).unwrap();
+    std::fs::write(h.program_dir.join("sub").join("f"), b"x").unwrap();
+
+    let report = h.uninstall_with(&h.target(), false, false);
+    assert!(report.result.is_ok(), "{report:?}");
+    let left: Vec<_> = std::fs::read_dir(&h.program_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, [OsString::from("tss-gameserver-agent.exe.old")]);
+    assert_eq!(
+        std::fs::read(h.program_dir.join("tss-gameserver-agent.exe.old")).unwrap(),
+        b"new build"
+    );
+    let line = format!(
+        "delete {} by hand after this prompt closes",
+        h.program_dir.display()
+    );
+    assert!(report.lines.contains(&line), "{:?}", report.lines);
+
+    // Run again from the renamed binary: it stays, the same advice is printed.
+    let old = h.program_dir.join("tss-gameserver-agent.exe.old");
+    let report = h.uninstall_with(&old, false, false);
+    assert!(report.result.is_ok(), "{report:?}");
+    assert!(old.is_file());
+    assert!(report.lines.contains(&line), "{:?}", report.lines);
+}
+
+#[test]
+fn uninstall_stop_timeout_deletes_nothing() {
+    let mut h = Host::new();
+    h.setup.stop_error = Some(io::ErrorKind::TimedOut);
+    h.installed(ScmState::Running);
+    let report = h.uninstall(true, false);
+    assert_eq!(step(&report), Some("stop"), "{report:?}");
+    assert_eq!(h.setup.state(SERVICE_NAME), Some(ScmState::Running));
+    assert!(h.target().is_file());
+    assert_eq!(h.security.changes(), []);
 }

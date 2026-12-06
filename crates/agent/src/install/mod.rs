@@ -6,6 +6,9 @@
 pub(crate) mod fake;
 #[cfg(test)]
 mod tests;
+mod uninstall;
+
+pub use uninstall::uninstall;
 
 use std::ffi::OsString;
 use std::fmt;
@@ -63,7 +66,7 @@ pub fn audit_dacl(sid: &str) -> String {
     format!("D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x1301bf;;;{sid})")
 }
 
-/// What `install` works with.
+/// What `install` and `uninstall` work with.
 pub struct Env<'a, S: Security, P: ServiceSetup> {
     pub security: &'a S,
     pub setup: &'a P,
@@ -124,17 +127,7 @@ fn run<S: Security, P: ServiceSetup>(
     env: &Env<'_, S, P>,
     lines: &mut Vec<String>,
 ) -> Result<(), InstallError> {
-    match env.security.is_elevated() {
-        Ok(true) => {}
-        Ok(false) => {
-            lines.push("run agent install from an elevated (administrator) prompt".into());
-            return Err(InstallError::NotElevated);
-        }
-        Err(e) => {
-            lines.push(format!("can't check elevation: {e}"));
-            return Err(InstallError::NotElevated);
-        }
-    }
+    elevated(env.security, "install", lines)?;
     let sid = service_sid(SERVICE_NAME);
     config_dir(env, &sid, lines).map_err(fail("config dir"))?;
 
@@ -214,6 +207,27 @@ fn run<S: Security, P: ServiceSetup>(
         next_steps(env, lines);
     }
     Ok(())
+}
+
+/// Refuses unless the process is elevated.
+fn elevated(
+    security: &impl Security,
+    command: &str,
+    lines: &mut Vec<String>,
+) -> Result<(), InstallError> {
+    match security.is_elevated() {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            lines.push(format!(
+                "run agent {command} from an elevated (administrator) prompt"
+            ));
+            Err(InstallError::NotElevated)
+        }
+        Err(e) => {
+            lines.push(format!("can't check elevation: {e}"));
+            Err(InstallError::NotElevated)
+        }
+    }
 }
 
 fn stop_error(e: &io::Error) -> String {

@@ -56,6 +56,18 @@ enum Command {
     /// Install the agent as a Windows service, or update it: set up the config dir and the
     /// key, copy this binary to Program Files and (re)configure the service. Run elevated.
     Install,
+    /// Stop and delete the service and remove its Program Files dir. The config dir, the key
+    /// and the permissions `discover` granted are kept unless `--purge` is given. Run
+    /// elevated.
+    Uninstall {
+        /// Also take back every permission `discover` granted the agent's account, then
+        /// delete the config dir (config, key, audit file, logs).
+        #[arg(long)]
+        purge: bool,
+        /// Print what would change, and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 /// Runs the command line and returns the process exit code.
@@ -91,6 +103,10 @@ fn run(cli: Cli) -> Result<(), String> {
             let _log = logging::init(LogOutput::Stderr, LogLevel::Info)?;
             install(&dir, given.as_deref())
         }
+        Command::Uninstall { purge, dry_run } => {
+            let _log = logging::init(LogOutput::Stderr, LogLevel::Info)?;
+            uninstall(&dir, purge, dry_run)
+        }
     }
 }
 
@@ -125,6 +141,37 @@ fn install(dir: &Path, given: Option<&Path>) -> Result<(), String> {
 #[cfg(not(windows))]
 fn install(_: &Path, _: Option<&Path>) -> Result<(), String> {
     Err("agent install needs Windows".to_owned())
+}
+
+#[cfg(windows)]
+fn uninstall(dir: &Path, purge: bool, dry_run: bool) -> Result<(), String> {
+    use crate::install::{Env, uninstall};
+
+    let exe = std::env::current_exe().map_err(|e| format!("can't find this binary: {e}"))?;
+    let program_files = std::env::var_os("ProgramFiles").ok_or("%ProgramFiles% is not set")?;
+    let program_dir = PathBuf::from(program_files).join(agent_host::SERVICE_NAME);
+    let report = uninstall(
+        &Env {
+            security: &agent_host::WindowsSecurity,
+            setup: &agent_host::WindowsSetup::new(),
+            exe: &exe,
+            program_dir: &program_dir,
+            config_dir: dir,
+            config_dir_arg: None,
+        },
+        &agent_host::WindowsHost::new(),
+        purge,
+        dry_run,
+    );
+    for line in &report.lines {
+        println!("{line}");
+    }
+    report.result.map_err(|e| e.to_string())
+}
+
+#[cfg(not(windows))]
+fn uninstall(_: &Path, _: bool, _: bool) -> Result<(), String> {
+    Err("agent uninstall needs Windows".to_owned())
 }
 
 #[cfg(windows)]

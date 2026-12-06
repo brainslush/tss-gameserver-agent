@@ -1,0 +1,250 @@
+//! `agent uninstall`: stops and deletes the service and removes the program dir; with
+//! `--purge`, also takes back what `discover` granted the agent's account and deletes the
+//! config dir. A missing service or dir is not an error, so a rerun converges.
+
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use agent_core::config::{DISCOVERED_FILE, Discovered};
+use agent_host::service_sid::service_sid;
+use agent_host::{HostBackend, SERVICE_NAME, Security, ServiceSetup};
+
+use super::{Env, InstallError, Report, STOP_WAIT, elevated, fail};
+use crate::discover::acl;
+
+/// The running binary's new name when uninstall runs from the program dir.
+const OLD_BINARY: &str = "tss-gameserver-agent.exe.old";
+
+/// Uninstalls the agent, in the steps of the design: elevation, stop, delete the service,
+/// remove the program dir; with `purge`, revoke every grant of the agent's account (service
+/// DACLs found by scanning, folders from `discovered.toml`) and, only if all succeed, delete
+/// the config dir. With `dry_run`, prints `would …` lines and changes nothing. Stops at the
+/// first failing step and names it.
+#[must_use]
+pub fn uninstall<S: Security, P: ServiceSetup, H: HostBackend>(
+    env: &Env<'_, S, P>,
+    host: &H,
+    purge: bool,
+    dry_run: bool,
+) -> Report {
+    let mut lines = Vec::new();
+    let result = run(env, host, purge, dry_run, &mut lines);
+    Report { lines, result }
+}
+
+fn run<S: Security, P: ServiceSetup, H: HostBackend>(
+    env: &Env<'_, S, P>,
+    host: &H,
+    purge: bool,
+    dry_run: bool,
+    lines: &mut Vec<String>,
+) -> Result<(), InstallError> {
+    elevated(env.security, "uninstall", lines)?;
+    let would = if dry_run { "would " } else { "" };
+
+    let installed = env
+        .setup
+        .query(SERVICE_NAME)
+        .map_err(|e| format!("can't read service {SERVICE_NAME}: {e}"))
+        .map_err(fail("stop"))?;
+    if installed.is_none() {
+        lines.push(format!("{would}skip service {SERVICE_NAME}: not installed"));
+    } else if dry_run {
+        lines.push(format!("would stop service {SERVICE_NAME}"));
+        lines.push(format!("would delete service {SERVICE_NAME}"));
+    } else {
+        env.setup
+            .stop(SERVICE_NAME, STOP_WAIT)
+            .map_err(|e| stop_error(&e))
+            .map_err(fail("stop"))?;
+        lines.push(format!("stopped {SERVICE_NAME}"));
+        env.setup
+            .delete(SERVICE_NAME)
+            .map_err(|e| format!("can't delete service {SERVICE_NAME}: {e}"))
+            .map_err(fail("delete"))?;
+        lines.push(format!("deleted service {SERVICE_NAME}"));
+    }
+
+    program_dir(env, dry_run, lines).map_err(fail("program dir"))?;
+
+    if purge {
+        revoke_and_delete(env, host, dry_run, lines)
+    } else {
+        let kept = if dry_run { "would keep" } else { "kept" };
+        lines.push(format!(
+            "{kept} {} (agent.toml, discovered.toml, the key, the audit file and logs) and \
+             the permissions discover granted; uninstall --purge removes them",
+            env.config_dir.display()
+        ));
+        Ok(())
+    }
+}
+
+fn stop_error(e: &io::Error) -> String {
+    if e.kind() == io::ErrorKind::TimedOut {
+        format!(
+            "{SERVICE_NAME} didn't stop within {} s; nothing was deleted, rerun uninstall",
+            STOP_WAIT.as_secs()
+        )
+    } else {
+        format!("can't stop {SERVICE_NAME}: {e}")
+    }
+}
+
+/// Removes the program dir. When the running binary is in it, removes everything else,
+/// renames the binary to [`OLD_BINARY`] and tells the admin to delete the dir by hand.
+fn program_dir<S: Security, P: ServiceSetup>(
+    env: &Env<'_, S, P>,
+    dry_run: bool,
+    lines: &mut Vec<String>,
+) -> Result<(), String> {
+    let dir = env.program_dir;
+    let would = if dry_run { "would " } else { "" };
+    if !dir.exists() {
+        lines.push(format!("{would}skip {}: doesn't exist", dir.display()));
+        return Ok(());
+    }
+    let Some(running) = running_in(env.exe, dir) else {
+        if !dry_run {
+            std::fs::remove_dir_all(dir)
+                .map_err(|e| format!("can't remove {}: {e}", dir.display()))?;
+        }
+        lines.push(format!("{would}remove {}", dir.display()));
+        return Ok(());
+    };
+    let old = dir.join(OLD_BINARY);
+    let entries =
+        std::fs::read_dir(dir).map_err(|e| format!("can't read {}: {e}", dir.display()))?;
+    for entry in entries {
+        let path = entry
+            .map_err(|e| format!("can't read {}: {e}", dir.display()))?
+            .path();
+        if path == running {
+            continue;
+        }
+        if !dry_run {
+            remove(&path).map_err(|e| format!("can't remove {}: {e}", path.display()))?;
+        }
+        lines.push(format!("{would}remove {}", path.display()));
+    }
+    if running != old {
+        if !dry_run {
+            std::fs::rename(&running, &old).map_err(|e| {
+                format!(
+                    "can't rename {} to {}: {e}",
+                    running.display(),
+                    old.display()
+                )
+            })?;
+        }
+        lines.push(format!(
+            "{would}rename the running {} to {}",
+            running.display(),
+            old.display()
+        ));
+    }
+    lines.push(format!(
+        "{would}delete {} by hand after this prompt closes",
+        dir.display()
+    ));
+    Ok(())
+}
+
+/// The running binary's path in `dir` (as `dir`'s entry), if it runs from there.
+fn running_in(exe: &Path, dir: &Path) -> Option<PathBuf> {
+    let exe = std::fs::canonicalize(exe).ok()?;
+    let dir_canonical = std::fs::canonicalize(dir).ok()?;
+    let same = |a: &Path, b: &Path| {
+        if cfg!(windows) {
+            a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+        } else {
+            a == b
+        }
+    };
+    let name = exe.file_name()?;
+    same(exe.parent()?, &dir_canonical).then(|| dir.join(name))
+}
+
+fn remove(path: &Path) -> io::Result<()> {
+    if std::fs::symlink_metadata(path)?.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    }
+}
+
+/// Revokes every grant of the agent's account, then deletes the config dir if all were
+/// revoked. On a failure, prints what wasn't applied and keeps the config dir, so
+/// `discovered.toml` is there for a rerun.
+fn revoke_and_delete<S: Security, P: ServiceSetup, H: HostBackend>(
+    env: &Env<'_, S, P>,
+    host: &H,
+    dry_run: bool,
+    lines: &mut Vec<String>,
+) -> Result<(), InstallError> {
+    let would = if dry_run { "would " } else { "" };
+    let none = || Discovered::new(String::new(), BTreeMap::new());
+    let baseline = std::fs::read_to_string(env.config_dir.join(DISCOVERED_FILE))
+        .ok()
+        .and_then(|text| Discovered::baseline(&text).ok());
+    let baseline = baseline.unwrap_or_else(|| {
+        // Service grants are still found by scanning.
+        lines.push("discovered.toml missing or unreadable: folder permissions not checked".into());
+        none()
+    });
+    let services = host
+        .services()
+        .map_err(|e| format!("can't list the services: {e}"))
+        .map_err(fail("revoke"))?;
+    let sid = service_sid(SERVICE_NAME);
+    let plan =
+        acl::plan(env.security, &sid, &none(), &baseline, &services).map_err(fail("revoke"))?;
+    lines.extend(plan.kept.iter().map(|l| format!("{would}{l}")));
+    if !plan.unreadable.is_empty() {
+        lines.push(format!(
+            "{would}skip {} services whose permissions can't be read (not revoked): {}",
+            plan.unreadable.len(),
+            plan.unreadable.join(", ")
+        ));
+    }
+    let config_dir = env.config_dir.display();
+    if dry_run {
+        lines.extend(plan.changes.iter().map(|c| format!("would {}", c.line())));
+        lines.push(format!("would delete {config_dir}"));
+        return Ok(());
+    }
+    let count = plan.changes.len();
+    for (i, change) in plan.changes.iter().enumerate() {
+        if let Err(e) = change.apply(env.security, &sid) {
+            lines.push(format!("failed: {}: {e}", change.line()));
+            lines.extend(
+                plan.changes[i + 1..]
+                    .iter()
+                    .map(|c| format!("not applied: {}", c.line())),
+            );
+            lines.push(format!(
+                "not applied: delete {config_dir} (kept with discovered.toml); rerun \
+                 uninstall --purge"
+            ));
+            return Err(InstallError::Step {
+                step: "revoke",
+                message: format!("{i} of {count} permission changes applied"),
+            });
+        }
+        lines.push(change.line());
+    }
+    match std::fs::remove_dir_all(env.config_dir) {
+        Ok(()) => lines.push(format!("deleted {config_dir}")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            lines.push(format!("skip {config_dir}: doesn't exist"));
+        }
+        Err(e) => {
+            return Err(InstallError::Step {
+                step: "config dir",
+                message: format!("can't delete {config_dir}: {e}"),
+            });
+        }
+    }
+    Ok(())
+}

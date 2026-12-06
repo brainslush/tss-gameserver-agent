@@ -11,7 +11,7 @@ use agent_protocol::ServiceId;
 
 /// One permission change.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Change {
+pub(crate) enum Change {
     GrantService(ServiceId, String),
     RevokeService(ServiceId, String),
     /// A missing profiles folder, created inheriting from its parent; its grant follows.
@@ -23,7 +23,7 @@ pub(super) enum Change {
 
 impl Change {
     /// The line printed for it.
-    pub(super) fn line(&self) -> String {
+    pub(crate) fn line(&self) -> String {
         match self {
             Self::GrantService(s, _) => format!("grant {}", s.as_str()),
             Self::RevokeService(s, _) => format!("revoke {}", s.as_str()),
@@ -34,7 +34,7 @@ impl Change {
     }
 
     /// Makes the change.
-    pub(super) fn apply(&self, security: &impl Security, sid: &str) -> io::Result<()> {
+    pub(crate) fn apply(&self, security: &impl Security, sid: &str) -> io::Result<()> {
         match self {
             Self::GrantService(s, dacl) | Self::RevokeService(s, dacl) => {
                 security.set_service_dacl(s, dacl)
@@ -61,7 +61,7 @@ impl Change {
 
 /// The changes in the order they are applied, and what was noticed on the way.
 #[derive(Debug, Default)]
-pub(super) struct Plan {
+pub(crate) struct Plan {
     pub changes: Vec<Change>,
     /// The SID's ACEs left alone, one line each.
     pub kept: Vec<String>,
@@ -100,7 +100,7 @@ fn kept(plan: &mut Plan, what: &str, aces: Vec<String>) {
 ///
 /// # Errors
 /// When a DACL that must be changed can't be read or understood.
-pub(super) fn plan(
+pub(crate) fn plan(
     security: &impl Security,
     sid: &str,
     new: &Discovered,
