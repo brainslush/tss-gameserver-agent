@@ -7,7 +7,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use agent_host::{Installed, ScmState, ServiceSetup, ServiceSpec};
+use agent_host::{Installed, ProcessWait, ScmState, ServiceSetup, ServiceSpec};
 
 /// A call the code under test made, in order. Queries are not recorded.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,6 +28,8 @@ pub struct FakeSetup {
     pub observe: Option<PathBuf>,
     /// `stop` fails with this, and leaves the service as it was.
     pub stop_error: Option<io::ErrorKind>,
+    /// What a successful `stop` reports about the process; `Waited` when unset.
+    pub process_wait: Option<ProcessWait>,
     /// `create` and `update` fail with this Win32 code, and change nothing.
     pub config_error: Option<i32>,
 }
@@ -116,11 +118,12 @@ impl ServiceSetup for FakeSetup {
         self.set_state(name, ScmState::Running)
     }
 
-    fn stop(&self, name: &str, wait: Duration) -> io::Result<()> {
+    fn stop(&self, name: &str, wait: Duration) -> io::Result<ProcessWait> {
         self.record(Call::Stop(name.to_owned(), wait));
         if let Some(kind) = self.stop_error {
             return Err(io::Error::from(kind));
         }
-        self.set_state(name, ScmState::Stopped)
+        self.set_state(name, ScmState::Stopped)?;
+        Ok(self.process_wait.clone().unwrap_or(ProcessWait::Waited))
     }
 }

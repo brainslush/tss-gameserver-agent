@@ -163,6 +163,9 @@ fn run(
         }
     }
     let _ = ready.send(());
+    // A failed open above drops its notification and drains its callbacks, which can set an
+    // earlier service's flag before the first sleep: handle those now, not at the next wake.
+    while handle_fired(&mut watched, &mut watched_dirs, &mut lost, sink) {}
     while !stop.load(Ordering::SeqCst) {
         ffi::sleep_alertable();
         // Again until a pass reopens nothing, so no flag set meanwhile waits for the next

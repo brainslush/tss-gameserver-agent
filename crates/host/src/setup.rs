@@ -42,6 +42,18 @@ pub struct Installed {
     pub exit_code: Option<u32>,
 }
 
+/// What [`ServiceSetup::stop`] did about the service's process once it was Stopped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProcessWait {
+    /// It waited until the process had exited.
+    Waited,
+    /// Nothing to wait for: the service had no process, or it was gone already.
+    NotNeeded,
+    /// The process couldn't be opened (the OS error, with its code), so `stop` waited for
+    /// Stopped only; the process may still be exiting.
+    Skipped(String),
+}
+
 pub trait ServiceSetup {
     /// The service, or `None` if it doesn't exist.
     ///
@@ -81,11 +93,12 @@ pub trait ServiceSetup {
     /// service's process to have exited (Windows reports Stopped before the process is gone,
     /// so its binary could still be locked); `TimedOut` otherwise. A service that isn't
     /// running counts as stopped, and so does one that doesn't exist (`Ok`, so `uninstall`
-    /// can be rerun); neither has a process to wait for.
+    /// can be rerun); neither has a process to wait for. When the process can't be opened,
+    /// it still stops the service and waits for Stopped only ([`ProcessWait::Skipped`]).
     ///
     /// # Errors
     /// `TimedOut` as above, or when it can't be stopped or queried.
-    fn stop(&self, name: &str, wait: Duration) -> io::Result<()>;
+    fn stop(&self, name: &str, wait: Duration) -> io::Result<ProcessWait>;
 }
 
 /// `ERROR_SERVICE_DOES_NOT_EXIST`.

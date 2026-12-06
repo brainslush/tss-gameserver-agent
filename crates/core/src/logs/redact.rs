@@ -131,12 +131,14 @@ impl LineMasker {
     /// One line (no LF in it): `***` when the state masks it, else [`redact`]ed. The record
     /// goes on; a caller ending one calls [`end_record`](Self::end_record).
     pub fn line<'a>(&mut self, raw: &'a str) -> Cow<'a, str> {
+        // One prefilter scan for both the redaction and the state.
+        let hot = may_hold_password(raw);
         let masked = if self.masks(raw) {
             Cow::Borrowed("***")
         } else {
-            redact(raw)
+            redact_scanned(raw, hot)
         };
-        self.advance(raw);
+        self.step(raw, hot);
         masked
     }
 
@@ -187,8 +189,13 @@ impl LineMasker {
 
     /// Moves past `raw` without masking it.
     pub(crate) fn advance(&mut self, raw: &str) {
+        self.step(raw, may_hold_password(raw));
+    }
+
+    /// [`advance`](Self::advance), with `hot` the result of [`may_hold_password`] on `raw`.
+    fn step(&mut self, raw: &str, hot: bool) {
         let blank = raw.trim().is_empty();
-        let own = ends(raw);
+        let own = ends_scanned(raw, hot);
         // What the line leaves whatever state it is read in.
         let tail = own & (DANGLING_BIT | KEY_BIT);
         let mut next = 0;
@@ -222,7 +229,12 @@ impl LineMasker {
 
 /// What `text`, as a line on its own, leaves for the next line.
 fn ends(text: &str) -> u8 {
-    if !may_hold_password(text) {
+    ends_scanned(text, may_hold_password(text))
+}
+
+/// [`ends`], with `hot` the result of [`may_hold_password`] on `text`.
+fn ends_scanned(text: &str, hot: bool) -> u8 {
+    if !hot {
         return CLEAN_BIT;
     }
     let (Some(command_line), Some(dangling), Some(key)) = (&*COMMAND_LINE, &*DANGLING, &*KEY_ONLY)
@@ -318,7 +330,12 @@ fn reached_lines(raw: &str) -> Vec<bool> {
 /// a password is returned as it is, without a copy.
 #[must_use]
 pub fn redact(text: &str) -> Cow<'_, str> {
-    if !may_hold_password(text) {
+    redact_scanned(text, may_hold_password(text))
+}
+
+/// [`redact`], with `hot` the result of [`may_hold_password`] on `text`.
+fn redact_scanned(text: &str, hot: bool) -> Cow<'_, str> {
+    if !hot {
         return Cow::Borrowed(text);
     }
     let (Some(command_line), Some(assignment)) = (&*COMMAND_LINE, &*ASSIGNMENT) else {

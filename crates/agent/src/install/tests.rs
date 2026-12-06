@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime};
 use agent_core::config::DISCOVERED_FILE;
 use agent_host::mock::MockHost;
 use agent_host::service_sid::service_sid;
-use agent_host::{ManualClock, SERVICE_NAME, ScmState};
+use agent_host::{ManualClock, ProcessWait, SERVICE_NAME, ScmState};
 
 use super::fake::{Call, FakeSetup};
 use super::{Env, InstallError, Report, install, uninstall};
@@ -390,6 +390,50 @@ fn stop_timeout_aborts_before_copy() {
             .changes()
             .iter()
             .any(|c| matches!(c, Change::Service(..)))
+    );
+}
+
+/// The old process couldn't be opened: install still swaps and restarts, and says it waited
+/// for Stopped only.
+#[test]
+fn update_goes_on_when_the_process_wait_was_skipped() {
+    let mut h = Host::new();
+    h.setup.process_wait = Some(ProcessWait::Skipped("access denied (os error 5)".into()));
+    h.installed(ScmState::Running);
+    let report = h.install();
+    assert!(report.result.is_ok(), "{report:?}");
+    assert!(
+        has(
+            &report,
+            "can't watch the old process (access denied (os error 5)); waited for Stopped only"
+        ),
+        "{:?}",
+        report.lines
+    );
+    assert!(
+        matches!(
+            &h.setup.calls()[..],
+            [Call::Stop(..), Call::Update(..), Call::Start(..)]
+        ),
+        "{:?}",
+        h.setup.calls()
+    );
+    assert_eq!(std::fs::read(h.target()).unwrap(), b"new build");
+}
+
+#[test]
+fn stop_timeout_message_says_the_service_may_be_stopped() {
+    let mut h = Host::new();
+    h.setup.stop_error = Some(io::ErrorKind::TimedOut);
+    h.installed(ScmState::Running);
+    let report = h.install();
+    let message = message(&report);
+    assert!(
+        message.contains("didn't finish stopping within 60 s")
+            && message.contains("the service may be stopped while its process still exits")
+            && message.contains("nothing else was changed")
+            && message.contains("Rerun install once it has exited"),
+        "{message}"
     );
 }
 
@@ -880,6 +924,24 @@ fn purge_dry_run_prints_only_changes_with_would() {
 }
 
 #[test]
+fn uninstall_goes_on_when_the_process_wait_was_skipped() {
+    let mut h = Host::new();
+    h.installed(ScmState::Running);
+    h.setup.process_wait = Some(ProcessWait::Skipped("access denied (os error 5)".into()));
+    let report = h.uninstall(false, false);
+    assert!(report.result.is_ok(), "{report:?}");
+    assert!(
+        has(
+            &report,
+            "can't watch the old process (access denied (os error 5)); waited for Stopped only"
+        ),
+        "{:?}",
+        report.lines
+    );
+    assert_eq!(h.setup.state(SERVICE_NAME), None);
+}
+
+#[test]
 fn uninstall_stop_timeout_deletes_nothing() {
     let mut h = Host::new();
     h.setup.stop_error = Some(io::ErrorKind::TimedOut);
@@ -889,6 +951,14 @@ fn uninstall_stop_timeout_deletes_nothing() {
     assert_eq!(h.setup.state(SERVICE_NAME), Some(ScmState::Running));
     assert!(h.target().is_file());
     assert_eq!(h.security.changes(), []);
+    let message = message(&report);
+    assert!(
+        message.contains("didn't finish stopping within 60 s")
+            && message.contains("the service may be stopped while its process still exits")
+            && message.contains("nothing else was changed")
+            && message.contains("Rerun uninstall once it has exited"),
+        "{message}"
+    );
 }
 
 fn message(report: &Report) -> String {

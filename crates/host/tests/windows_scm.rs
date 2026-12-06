@@ -216,7 +216,6 @@ fn stop_returns_after_the_process_exited() {
     assert!(t0.elapsed() < Duration::from_secs(5));
 }
 
-/// Polls `query` until `done` holds for its result; panics after `limit`.
 #[test]
 #[ignore = "needs admin; CI runs it"]
 fn service_listing_lists_a_readable_service() {
@@ -234,6 +233,7 @@ fn service_listing_lists_a_readable_service() {
     assert!(services.iter().any(|s| s.name.as_str() == name));
 }
 
+/// Polls `query` until `done` holds for its result; panics after `limit`.
 fn wait_until(
     setup: WindowsSetup,
     name: &str,

@@ -19,7 +19,8 @@ use std::time::Duration;
 use agent_host::sddl::writers_outside;
 use agent_host::service_sid::service_sid;
 use agent_host::{
-    ERROR_SERVICE_MARKED_FOR_DELETE, SERVICE_NAME, ScmState, Security, ServiceSetup, ServiceSpec,
+    ERROR_SERVICE_MARKED_FOR_DELETE, ProcessWait, SERVICE_NAME, ScmState, Security, ServiceSetup,
+    ServiceSpec,
 };
 use agent_protocol::ServiceId;
 
@@ -169,11 +170,12 @@ fn run<S: Security, P: ServiceSetup>(
         .is_some_and(|s| s.state != ScmState::Stopped);
     let was_running = match &installed {
         Some(service) if stopped => {
-            env.setup
+            let waited = env
+                .setup
                 .stop(SERVICE_NAME, STOP_WAIT)
-                .map_err(|e| stop_error(&e))
+                .map_err(|e| stop_error(&e, "install"))
                 .map_err(fail("stop"))?;
-            lines.push(format!("stopped {SERVICE_NAME}"));
+            stopped_lines(&waited, lines);
             matches!(service.state, ScmState::Running | ScmState::StartPending)
         }
         _ => false,
@@ -275,16 +277,29 @@ fn service_error(verb: &str, e: &io::Error) -> String {
     }
 }
 
-fn stop_error(e: &io::Error) -> String {
+/// Why `command` (`install` or `uninstall`) couldn't stop the service. A timeout may come
+/// after Stopped, while the process still exits.
+fn stop_error(e: &io::Error, command: &str) -> String {
     if e.kind() == io::ErrorKind::TimedOut {
         format!(
-            "{SERVICE_NAME} didn't stop within {} s; the binary and the service are unchanged, \
-             rerun install",
+            "{SERVICE_NAME} didn't finish stopping within {} s (the service may be stopped \
+             while its process still exits); nothing else was changed. Rerun {command} once \
+             it has exited.",
             STOP_WAIT.as_secs()
         )
     } else {
         format!("can't stop {SERVICE_NAME}: {e}")
     }
+}
+
+/// The lines for a stop that succeeded, saying so when the old process wasn't waited for.
+fn stopped_lines(waited: &ProcessWait, lines: &mut Vec<String>) {
+    if let ProcessWait::Skipped(e) = waited {
+        lines.push(format!(
+            "can't watch the old process ({e}); waited for Stopped only"
+        ));
+    }
+    lines.push(format!("stopped {SERVICE_NAME}"));
 }
 
 /// Creates the config dir and `logs\` if missing and sets their protected DACLs; creates

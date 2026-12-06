@@ -14,8 +14,8 @@ use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use super::ffi;
 use crate::ScmState;
 use crate::setup::{
-    ERROR_SERVICE_DOES_NOT_EXIST, Installed, RECOVERY, RECOVERY_RESET, ServiceSetup, ServiceSpec,
-    binary_of, deleted_already,
+    ERROR_SERVICE_DOES_NOT_EXIST, Installed, ProcessWait, RECOVERY, RECOVERY_RESET, ServiceSetup,
+    ServiceSpec, binary_of, deleted_already,
 };
 use crate::windows_rules::scm_state;
 
@@ -166,18 +166,21 @@ impl ServiceSetup for WindowsSetup {
             .map_err(io_error)
     }
 
-    fn stop(&self, name: &str, wait: Duration) -> io::Result<()> {
+    fn stop(&self, name: &str, wait: Duration) -> io::Result<ProcessWait> {
         let service = match open(name, ServiceAccess::STOP | ServiceAccess::QUERY_STATUS) {
             Ok(service) => service,
             // Not installed: nothing runs, so `uninstall` can be run again.
-            Err(e) if e.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST) => return Ok(()),
+            Err(e) if e.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST) => {
+                return Ok(ProcessWait::NotNeeded);
+            }
             Err(e) => return Err(e),
         };
         // A stopped service reports PID 0, so the process is found now, before Stop. The
         // handle keeps the PID from being reused while we wait. Already stopped: nothing to
-        // wait for.
+        // wait for. A process that can't be opened doesn't block the stop: the caller is
+        // told that only Stopped was waited for.
         let (_, pid) = ffi::query_service_status(&service)?;
-        let process = ffi::ProcessExit::open(pid)?;
+        let process = ffi::ProcessExit::open(pid).map_err(|e| e.to_string());
         match service.stop() {
             Ok(_) => {}
             // Already stopped, or already stopping (no control accepted while pending).
@@ -194,17 +197,21 @@ impl ServiceSetup for WindowsSetup {
             if status.current_state == ServiceState::Stopped {
                 // The service manager says Stopped before the process has necessarily
                 // exited; wait for that too, so the binary can be replaced.
-                let exited = match &process {
-                    Some(process) => process.wait(wait.saturating_sub(t0.elapsed()))?,
-                    None => true,
-                };
-                return if exited {
-                    Ok(())
-                } else {
-                    Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        format!("the process of service `{name}` did not exit within {wait:?}"),
-                    ))
+                return match &process {
+                    Ok(Some(process)) => {
+                        if process.wait(wait.saturating_sub(t0.elapsed()))? {
+                            Ok(ProcessWait::Waited)
+                        } else {
+                            Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                format!(
+                                    "the process of service `{name}` did not exit within {wait:?}"
+                                ),
+                            ))
+                        }
+                    }
+                    Ok(None) => Ok(ProcessWait::NotNeeded),
+                    Err(e) => Ok(ProcessWait::Skipped(e.clone())),
                 };
             }
             let elapsed = t0.elapsed();

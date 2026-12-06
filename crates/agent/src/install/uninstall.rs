@@ -10,7 +10,7 @@ use agent_core::config::{AGENT_FILE, AgentConfig, DISCOVERED_FILE, Discovered};
 use agent_host::service_sid::service_sid;
 use agent_host::{HostBackend, SERVICE_NAME, Security, ServiceSetup};
 
-use super::{Env, InstallError, Report, STOP_WAIT, elevated, fail};
+use super::{Env, InstallError, Report, STOP_WAIT, elevated, fail, stop_error, stopped_lines};
 use crate::discover::acl;
 
 /// The running binary's new name when uninstall runs from the program dir.
@@ -56,11 +56,12 @@ fn run<S: Security, P: ServiceSetup, H: HostBackend>(
         lines.push(format!("would stop service {SERVICE_NAME}"));
         lines.push(format!("would delete service {SERVICE_NAME}"));
     } else {
-        env.setup
+        let waited = env
+            .setup
             .stop(SERVICE_NAME, STOP_WAIT)
-            .map_err(|e| stop_error(&e))
+            .map_err(|e| stop_error(&e, "uninstall"))
             .map_err(fail("stop"))?;
-        lines.push(format!("stopped {SERVICE_NAME}"));
+        stopped_lines(&waited, lines);
         env.setup
             .delete(SERVICE_NAME)
             .map_err(|e| format!("can't delete service {SERVICE_NAME}: {e}"))
@@ -80,17 +81,6 @@ fn run<S: Security, P: ServiceSetup, H: HostBackend>(
             env.config_dir.display()
         ));
         Ok(())
-    }
-}
-
-fn stop_error(e: &io::Error) -> String {
-    if e.kind() == io::ErrorKind::TimedOut {
-        format!(
-            "{SERVICE_NAME} didn't stop within {} s; nothing was deleted, rerun uninstall",
-            STOP_WAIT.as_secs()
-        )
-    } else {
-        format!("can't stop {SERVICE_NAME}: {e}")
     }
 }
 
