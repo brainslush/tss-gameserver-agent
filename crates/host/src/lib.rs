@@ -22,7 +22,7 @@ pub use setup::{
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{WindowsHost, WindowsSecurity, WindowsSetup};
+pub use windows::{ProcessExit, WindowsHost, WindowsSecurity, WindowsSetup};
 
 /// The agent's Windows service name; its virtual account is `NT SERVICE\tss-gameserver-agent`.
 pub const SERVICE_NAME: &str = "tss-gameserver-agent";

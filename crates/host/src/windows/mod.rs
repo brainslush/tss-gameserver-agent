@@ -20,6 +20,7 @@ use std::time::SystemTime;
 use agent_core::config::WinPath;
 use agent_protocol::ServiceId;
 
+pub use ffi::ProcessExit;
 pub use security::WindowsSecurity;
 pub use setup::WindowsSetup;
 

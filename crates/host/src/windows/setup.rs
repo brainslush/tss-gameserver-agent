@@ -173,6 +173,11 @@ impl ServiceSetup for WindowsSetup {
             Err(e) if e.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST) => return Ok(()),
             Err(e) => return Err(e),
         };
+        // A stopped service reports PID 0, so the process is found now, before Stop. The
+        // handle keeps the PID from being reused while we wait. Already stopped: nothing to
+        // wait for.
+        let (_, pid) = ffi::query_service_status(&service)?;
+        let process = ffi::ProcessExit::open(pid)?;
         match service.stop() {
             Ok(_) => {}
             // Already stopped, or already stopping (no control accepted while pending).
@@ -187,7 +192,20 @@ impl ServiceSetup for WindowsSetup {
         loop {
             let status = service.query_status().map_err(io_error)?;
             if status.current_state == ServiceState::Stopped {
-                return Ok(());
+                // The service manager says Stopped before the process has necessarily
+                // exited; wait for that too, so the binary can be replaced.
+                let exited = match &process {
+                    Some(process) => process.wait(wait.saturating_sub(t0.elapsed()))?,
+                    None => true,
+                };
+                return if exited {
+                    Ok(())
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("the process of service `{name}` did not exit within {wait:?}"),
+                    ))
+                };
             }
             let elapsed = t0.elapsed();
             if elapsed >= wait {

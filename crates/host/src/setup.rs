@@ -77,9 +77,11 @@ pub trait ServiceSetup {
     /// When it can't be started (already running included).
     fn start(&self, name: &str) -> io::Result<()>;
 
-    /// Asks to stop, then waits up to `wait` for Stopped; `TimedOut` otherwise. A service
-    /// that isn't running counts as stopped, and so does one that doesn't exist (`Ok`, so
-    /// `uninstall` can be rerun).
+    /// Asks to stop, then waits up to `wait`, all told, for Stopped **and** for the
+    /// service's process to have exited (Windows reports Stopped before the process is gone,
+    /// so its binary could still be locked); `TimedOut` otherwise. A service that isn't
+    /// running counts as stopped, and so does one that doesn't exist (`Ok`, so `uninstall`
+    /// can be rerun); neither has a process to wait for.
     ///
     /// # Errors
     /// `TimedOut` as above, or when it can't be stopped or queried.

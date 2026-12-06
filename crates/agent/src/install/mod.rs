@@ -297,8 +297,13 @@ fn config_dir<S: Security, P: ServiceSetup>(
     let dir = env.config_dir;
     let logs = dir.join(LOG_DIR);
     let audit = dir.join(AUDIT_FILE);
-    // A non-admin owner could undo the DACLs set below, so check before changing anything.
-    for path in [dir, logs.as_path(), audit.as_path()] {
+    // A non-admin owner could undo the DACLs set below, so check before changing anything:
+    // the dir, `logs\`, the audit file and every other top-level entry (`agent.toml`,
+    // `discovered.toml`, ...). Not recursive: the agent's account writes its own files
+    // under `logs\`.
+    let mut paths = vec![dir.to_owned(), logs.clone(), audit.clone()];
+    paths.extend(top_level(dir)?);
+    for path in &paths {
         if let Some(owner) = owner_of(env.security, path)?
             && !ADMINS.iter().any(|a| a.eq_ignore_ascii_case(&owner))
         {
@@ -319,6 +324,16 @@ fn config_dir<S: Security, P: ServiceSetup>(
         Err(e) => return Err(format!("can't create {}: {e}", audit.display())),
     }
     set_dacl(env.security, &audit, &audit_dacl(sid), lines)
+}
+
+/// The entries directly in `dir`; none while it doesn't exist.
+fn top_level(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let read = |e: io::Error| format!("can't read {}: {e}", dir.display());
+    match std::fs::read_dir(dir) {
+        Ok(entries) => entries.map(|e| e.map(|e| e.path()).map_err(read)).collect(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(read(e)),
+    }
 }
 
 /// The owner of `path` (as SDDL writes it), or `None` if it doesn't exist.

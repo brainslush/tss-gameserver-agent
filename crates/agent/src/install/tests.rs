@@ -1043,6 +1043,9 @@ fn admin_with_user_default_owner_installs_owned_by_administrators() {
     assert!(!dacl.contains(USER), "{dacl}");
     assert_eq!(std::fs::read(h.target()).unwrap(), b"new build");
 
+    // The key file: on Windows `private_file::create` makes it `O:BA`; the fake doesn't see
+    // that write, so it would show the creator.
+    h.security.set_owner(&h.config_dir.join(KEY_FILE), "BA");
     // A rerun finds everything owned by Administrators.
     let second = h.install();
     assert!(second.result.is_ok(), "{second:?}");
@@ -1067,4 +1070,195 @@ fn service_marked_for_deletion_says_what_to_close() {
             "{message}"
         );
     }
+}
+
+/// Rewrites `agent.toml`'s allowlist to also permit `ASG-HC1`.
+fn allowlist_asg_hc1(h: &Host) {
+    let file = h.config_dir.join("agent.toml");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let widened = text.replace(r#"include = ["TSS*"]"#, r#"include = ["TSS*", "ASG-HC1"]"#);
+    assert_ne!(widened, text);
+    std::fs::write(&file, widened).unwrap();
+}
+
+/// A DACL `edit_dacl` can't understand.
+const GARBLED_DACL: &str = "not a dacl";
+
+#[test]
+fn purge_skips_unrelated_unreadable_services() {
+    let h = Host::new();
+    h.installed_and_discovered();
+    h.mock
+        .set_unreadable_services(vec!["SomeOtherSvc".to_owned()]);
+    let report = h.uninstall(true, false);
+    assert!(report.result.is_ok(), "{report:?}");
+    assert!(
+        report
+            .lines
+            .iter()
+            .any(|l| l.starts_with("skip ") && l.contains("SomeOtherSvc")),
+        "{:?}",
+        report.lines
+    );
+    assert!(!h.config_dir.exists());
+    for s in GRANTED {
+        assert!(!has_agent_grant(&h.security.service(s).unwrap()), "{s}");
+    }
+}
+
+#[test]
+fn purge_fails_on_an_unreadable_discovered_service() {
+    // With agent.toml (TSS-HC1 is allowlisted too) and without it (discovered.toml only).
+    for agent_toml in [true, false] {
+        let h = Host::new();
+        h.installed_and_discovered();
+        if !agent_toml {
+            std::fs::remove_file(h.config_dir.join("agent.toml")).unwrap();
+        }
+        h.mock.set_unreadable_services(vec!["TSS-HC1".to_owned()]);
+        let changes = h.security.changes();
+
+        let dry = h.uninstall(true, true);
+        assert_eq!(step(&dry), Some("revoke"), "{agent_toml}: {dry:?}");
+        assert_eq!(h.security.changes(), changes, "{agent_toml}");
+        assert!(has(&dry, "TSS-HC1"), "{:?}", dry.lines);
+
+        let report = h.uninstall(true, false);
+        assert_eq!(step(&report), Some("revoke"), "{agent_toml}: {report:?}");
+        assert_eq!(message(&dry), message(&report));
+        assert!(message(&report).contains("TSS-HC1"), "{}", message(&report));
+        assert!(h.config_dir.is_dir());
+        assert!(h.config_dir.join(DISCOVERED_FILE).is_file());
+        assert!(has(&report, "TSS-HC1"), "{:?}", report.lines);
+        assert!(
+            !has(&report, &format!("deleted {}", h.config_dir.display())),
+            "{:?}",
+            report.lines
+        );
+        assert_eq!(
+            has(&report, "agent.toml missing"),
+            !agent_toml,
+            "{:?}",
+            report.lines
+        );
+    }
+}
+
+#[test]
+fn purge_fails_on_an_unreadable_dacl_of_an_allowlisted_service() {
+    let h = Host::new();
+    h.installed_and_discovered();
+    allowlist_asg_hc1(&h);
+    h.security.set_service("ASG-HC1", GARBLED_DACL);
+    let report = h.uninstall(true, false);
+    assert_eq!(step(&report), Some("revoke"), "{report:?}");
+    assert!(message(&report).contains("ASG-HC1"), "{}", message(&report));
+    assert!(h.config_dir.is_dir());
+    assert!(h.config_dir.join(DISCOVERED_FILE).is_file());
+    assert!(has(&report, "ASG-HC1"), "{:?}", report.lines);
+    // The grants that could be read are taken back all the same.
+    for s in GRANTED {
+        assert!(!has_agent_grant(&h.security.service(s).unwrap()), "{s}");
+    }
+
+    // Without a readable agent.toml only discovered.toml counts: ASG-HC1 is skipped.
+    for unreadable in [false, true] {
+        let h = Host::new();
+        h.installed_and_discovered();
+        let agent = h.config_dir.join("agent.toml");
+        std::fs::remove_file(&agent).unwrap();
+        if unreadable {
+            std::fs::create_dir(&agent).unwrap();
+        }
+        h.security.set_service("ASG-HC1", GARBLED_DACL);
+        let report = h.uninstall(true, false);
+        assert!(report.result.is_ok(), "{unreadable}: {report:?}");
+        assert!(
+            report
+                .lines
+                .iter()
+                .any(|l| l.starts_with("skip ") && l.contains("ASG-HC1")),
+            "{:?}",
+            report.lines
+        );
+        let notice = if unreadable {
+            "agent.toml can't be read"
+        } else {
+            "agent.toml missing"
+        };
+        assert!(has(&report, notice), "{notice}: {:?}", report.lines);
+        assert!(!h.config_dir.exists());
+    }
+}
+
+#[test]
+fn non_admin_owned_agent_toml_refuses() {
+    for name in ["agent.toml", DISCOVERED_FILE, "notes.txt"] {
+        let h = Host::new();
+        std::fs::create_dir(&h.config_dir).unwrap();
+        h.security.set_path(&h.config_dir, &config_dacl());
+        let path = h.config_dir.join(name);
+        std::fs::write(&path, b"x").unwrap();
+        h.security.set_owner(&path, USER);
+        let report = h.install();
+        assert_eq!(step(&report), Some("config dir"), "{name}: {report:?}");
+        let message = message(&report);
+        assert!(
+            message.contains(&path.display().to_string()) && message.contains("non-admin"),
+            "{message}"
+        );
+        assert_eq!(h.security.changes(), [], "{name}");
+        assert!(!h.config_dir.join(KEY_FILE).exists());
+    }
+
+    // Not recursive: the agent's account writes its own files under logs\.
+    let h = Host::new();
+    std::fs::create_dir(&h.config_dir).unwrap();
+    h.security.set_path(&h.config_dir, &config_dacl());
+    let logs = h.config_dir.join(LOG_DIR);
+    std::fs::create_dir(&logs).unwrap();
+    h.security.set_path(&logs, &config_dacl());
+    let log = logs.join("agent.log");
+    std::fs::write(&log, b"x").unwrap();
+    h.security.set_owner(&log, USER);
+    let report = h.install();
+    assert!(report.result.is_ok(), "{report:?}");
+}
+
+#[test]
+fn purge_dry_run_with_unreadable_baseline_fails() {
+    let h = Host::new();
+    h.installed_and_discovered();
+    let file = h.config_dir.join(DISCOVERED_FILE);
+    std::fs::write(&file, "not = [toml").unwrap();
+    let changes = h.security.changes();
+    let calls = h.setup.calls();
+    let dacls = granted_dacls(&h.security);
+
+    let dry = h.uninstall(true, true);
+    assert_eq!(step(&dry), Some("revoke"), "{dry:?}");
+    // It printed its lines first.
+    for s in GRANTED {
+        assert!(
+            has(&dry, &format!("would revoke {s}")),
+            "{s}: {:?}",
+            dry.lines
+        );
+    }
+    let line = format!(
+        "would not delete {} (kept: discovered.toml couldn't be read)",
+        h.config_dir.display()
+    );
+    assert!(dry.lines.contains(&line), "{line}: {:?}", dry.lines);
+    // Nothing changed.
+    assert_eq!(h.security.changes(), changes);
+    assert_eq!(h.setup.calls(), calls);
+    assert_eq!(granted_dacls(&h.security), dacls);
+    assert_eq!(std::fs::read(&file).unwrap(), b"not = [toml");
+    assert!(h.program_dir.join("tss-gameserver-agent.exe").is_file());
+
+    // The same error as the real run.
+    let real = h.uninstall(true, false);
+    assert_eq!(step(&real), Some("revoke"), "{real:?}");
+    assert_eq!(message(&dry), message(&real));
 }

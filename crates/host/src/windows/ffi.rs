@@ -11,8 +11,9 @@ use std::path::Path;
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, ERROR_SUCCESS, FILETIME,
-    GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree, NO_ERROR, SYSTEMTIME,
+    ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA,
+    ERROR_SUCCESS, FILETIME, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree, NO_ERROR, SYSTEMTIME,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{GetExtendedUdpTable, UDP_TABLE_OWNER_PID};
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
@@ -48,7 +49,8 @@ use windows_sys::Win32::System::Services::{
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetProcessTimes, INFINITE, OpenProcess, OpenProcessToken,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueueUserAPC, SleepEx,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueueUserAPC, SleepEx,
+    WaitForSingleObject,
 };
 use windows_sys::Win32::System::Time::{
     DYNAMIC_TIME_ZONE_INFORMATION, FileTimeToSystemTime, GetDynamicTimeZoneInformation,
@@ -573,6 +575,51 @@ pub(crate) fn process_start_ticks(pid: u32) -> io::Result<u64> {
         return Err(io::Error::last_os_error());
     }
     Ok((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
+/// A handle to a process, opened with `SYNCHRONIZE` only, to wait for its exit. Holding it
+/// keeps the process object, so its PID can't be reused for another process meanwhile.
+pub struct ProcessExit(OwnedHandle);
+
+impl ProcessExit {
+    /// Opens process `pid`; `None` when there is nothing to wait for: PID 0 (no process) or
+    /// a process that is already gone.
+    ///
+    /// # Errors
+    /// When the process exists but can't be opened (access denied, say).
+    pub fn open(pid: u32) -> io::Result<Option<Self>> {
+        if pid == 0 {
+            return Ok(None);
+        }
+        // SAFETY: no pointers; the returned handle is checked below.
+        let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        if raw.is_null() {
+            let e = io::Error::last_os_error();
+            // No process with that PID (any more).
+            if e.raw_os_error() == i32::try_from(ERROR_INVALID_PARAMETER).ok() {
+                return Ok(None);
+            }
+            return Err(e);
+        }
+        // SAFETY: `raw` is a valid process handle we own and nothing else closes.
+        Ok(Some(Self(unsafe { OwnedHandle::from_raw_handle(raw) })))
+    }
+
+    /// Waits up to `timeout` for the process to exit: `true` once it has, `false` if it is
+    /// still running when `timeout` is up.
+    ///
+    /// # Errors
+    /// When the wait itself fails.
+    pub fn wait(&self, timeout: std::time::Duration) -> io::Result<bool> {
+        // Below `INFINITE`, so a long timeout stays bounded.
+        let ms = u32::try_from(timeout.as_millis()).map_or(INFINITE - 1, |ms| ms.min(INFINITE - 1));
+        // SAFETY: the handle is valid for `self`'s lifetime.
+        match unsafe { WaitForSingleObject(self.0.as_raw_handle(), ms) } {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
 }
 
 /// The raw `dwLocalPort` of every bound UDP endpoint, IPv4 and IPv6.
