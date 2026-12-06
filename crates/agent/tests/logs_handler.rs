@@ -204,7 +204,7 @@ async fn setup_with(prepare: impl FnOnce(&MockHost)) -> Setup {
     let topo = Arc::new(Topology::from_config(&config));
     let (pushes, rx) = broadcast::channel(4096);
     // The monitor reads the plain host: the hooks see the registry's and the handler's access.
-    let monitor = monitor::spawn(
+    let (monitor, _task) = monitor::spawn(
         Arc::new(host.clone()),
         Arc::clone(&topo),
         config.allowlist().clone(),
@@ -214,7 +214,7 @@ async fn setup_with(prepare: impl FnOnce(&MockHost)) -> Setup {
     )
     .await
     .unwrap();
-    let registry = Registry::spawn(
+    let (registry, _tasks) = Registry::spawn(
         Arc::clone(&hooked),
         Arc::clone(&topo),
         &config,

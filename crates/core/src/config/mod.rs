@@ -89,6 +89,31 @@ fn mib_to_bytes(mib: u64) -> usize {
     usize::try_from(mib.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX)
 }
 
+/// How much the agent writes to its own log (`[log] level`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LogLevel {
+    Error,
+    Warn,
+    #[default]
+    Info,
+    Debug,
+}
+
+impl LogLevel {
+    /// The accepted spellings, for messages.
+    const ALLOWED: &'static str = "error, warn, info, debug";
+
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "error" => Some(Self::Error),
+            "warn" => Some(Self::Warn),
+            "info" => Some(Self::Info),
+            "debug" => Some(Self::Debug),
+            _ => None,
+        }
+    }
+}
+
 /// Which site URLs the config accepts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SitePolicy {
@@ -144,6 +169,10 @@ pub enum Problem {
     BadLogsValue {
         field: &'static str,
     },
+    /// `[log] level` is not one of the allowed names.
+    BadLogLevel {
+        value: String,
+    },
     Allowlist(AllowlistError),
     /// A service named in `used_in` ("instance" or "discovered") that the allowlist doesn't permit.
     NotPermitted {
@@ -187,6 +216,11 @@ impl fmt::Display for Problem {
                 "logs.{field} must be between {} and {}",
                 LOGS_MEMORY_MIB.start(),
                 LOGS_MEMORY_MIB.end()
+            ),
+            Self::BadLogLevel { value } => write!(
+                f,
+                "log.level `{value}` is not one of: {}",
+                LogLevel::ALLOWED
             ),
             Self::Allowlist(e) => e.fmt(f),
             Self::NotPermitted { service, used_in } => write!(
@@ -316,6 +350,7 @@ pub struct Config {
     follow_interval: Duration,
     patterns: PatternsConfig,
     logs: LogsConfig,
+    log_level: LogLevel,
     discovered: Option<Discovered>,
 }
 
@@ -398,6 +433,7 @@ impl Config {
         let rate_limits = parse_rate_limits(&raw.rate_limits, &mut problems);
         let patterns = parse_patterns(raw.patterns, &mut problems);
         let logs = parse_logs(&raw.logs, &mut problems);
+        let log_level = parse_log_level(&raw.log, &mut problems);
         let allowlist = Allowlist::new(
             raw.allowlist.mode,
             &raw.allowlist.include,
@@ -434,6 +470,7 @@ impl Config {
                 follow_interval,
                 patterns,
                 logs,
+                log_level,
                 discovered,
             }),
             _ => Err(ConfigError::Invalid(problems)),
@@ -482,6 +519,12 @@ impl Config {
     #[must_use]
     pub fn logs(&self) -> &LogsConfig {
         &self.logs
+    }
+
+    /// How much the agent logs; `Info` when `[log]` is absent.
+    #[must_use]
+    pub fn log_level(&self) -> LogLevel {
+        self.log_level
     }
 
     /// `None` until `agent discover` has run.
@@ -559,6 +602,18 @@ fn parse_logs(raw: &agent::RawLogs, problems: &mut Vec<Problem>) -> LogsConfig {
             LogsConfig::default()
         }
     }
+}
+
+fn parse_log_level(raw: &agent::RawLog, problems: &mut Vec<Problem>) -> LogLevel {
+    let Some(text) = &raw.level else {
+        return LogLevel::default();
+    };
+    LogLevel::parse(text).unwrap_or_else(|| {
+        problems.push(Problem::BadLogLevel {
+            value: text.clone(),
+        });
+        LogLevel::default()
+    })
 }
 
 fn parse_patterns(raw: agent::RawPatterns, problems: &mut Vec<Problem>) -> PatternsConfig {

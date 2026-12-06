@@ -10,6 +10,7 @@ mod ports;
 mod process;
 mod scm;
 mod security;
+mod setup;
 mod watch;
 
 use std::fs::File;
@@ -20,6 +21,7 @@ use agent_core::config::WinPath;
 use agent_protocol::ServiceId;
 
 pub use security::WindowsSecurity;
+pub use setup::WindowsSetup;
 
 use crate::a2s::{self, QueryError, StdUdp};
 use crate::{

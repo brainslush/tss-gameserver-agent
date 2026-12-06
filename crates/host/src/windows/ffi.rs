@@ -40,10 +40,11 @@ use windows_sys::Win32::System::IO::{CancelIoEx, OVERLAPPED};
 use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::System::Services::{
     CloseServiceHandle, ENUM_SERVICE_STATUS_PROCESSW, EnumServicesStatusExW,
-    NotifyServiceStatusChangeW, OpenSCManagerW, QueryServiceObjectSecurity, QueryServiceStatusEx,
-    SC_ENUM_PROCESS_INFO, SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE,
-    SC_STATUS_PROCESS_INFO, SERVICE_NOTIFY_2W, SERVICE_NOTIFY_STATUS_CHANGE, SERVICE_STATE_ALL,
-    SERVICE_STATUS_PROCESS, SERVICE_WIN32, SetServiceObjectSecurity,
+    NotifyServiceStatusChangeW, OpenSCManagerW, QueryServiceConfig2W, QueryServiceObjectSecurity,
+    QueryServiceStatusEx, SC_ENUM_PROCESS_INFO, SC_HANDLE, SC_MANAGER_CONNECT,
+    SC_MANAGER_ENUMERATE_SERVICE, SC_STATUS_PROCESS_INFO, SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
+    SERVICE_DELAYED_AUTO_START_INFO, SERVICE_NOTIFY_2W, SERVICE_NOTIFY_STATUS_CHANGE,
+    SERVICE_STATE_ALL, SERVICE_STATUS_PROCESS, SERVICE_WIN32, SetServiceObjectSecurity,
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetProcessTimes, INFINITE, OpenProcess, OpenProcessToken,
@@ -409,6 +410,30 @@ pub(crate) fn query_service_status(
         return Err(io::Error::last_os_error());
     }
     Ok((status.dwCurrentState, status.dwProcessId))
+}
+
+/// Whether the service's automatic start is delayed (`windows-service` can set this but not
+/// read it). The handle needs `QUERY_CONFIG`.
+pub(crate) fn delayed_auto_start(service: &windows_service::service::Service) -> io::Result<bool> {
+    let mut info = SERVICE_DELAYED_AUTO_START_INFO {
+        fDelayedAutostart: 0,
+    };
+    let mut needed: u32 = 0;
+    // SAFETY: `Service` owns a valid handle for its lifetime; `info` is writable for the size
+    // passed, which is the size of the structure this info level returns.
+    let ok = unsafe {
+        QueryServiceConfig2W(
+            service.raw_handle(),
+            SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
+            (&raw mut info).cast(),
+            u32::try_from(size_of::<SERVICE_DELAYED_AUTO_START_INFO>()).unwrap_or(u32::MAX),
+            &raw mut needed,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.fDelayedAutostart != 0)
 }
 
 /// Every Win32 service, with its state and process.

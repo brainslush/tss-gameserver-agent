@@ -7,7 +7,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use agent_core::config::{DiscoveredService, SitePolicy};
+use agent_core::config::{DiscoveredService, LogLevel, SitePolicy};
 use agent_core::patterns::PatternsConfig;
 use agent_core::{Config, ConfigError, Problem};
 use agent_protocol::ServiceId;
@@ -448,6 +448,46 @@ fn bad_logs_value_is_a_problem() {
 #[test]
 fn unknown_logs_key_is_rejected() {
     let text = format!("{AGENT}\n[logs]\nfoo = 1\n");
+    assert!(matches!(
+        Config::parse(&text, None),
+        Err(ConfigError::Toml { .. })
+    ));
+}
+
+#[test]
+fn log_level_parses_and_defaults_to_info() {
+    assert_eq!(
+        Config::parse(AGENT, None).unwrap().log_level(),
+        LogLevel::Info
+    );
+    let text = format!("{AGENT}\n[log]\nlevel = \"debug\"\n");
+    assert_eq!(
+        Config::parse(&text, None).unwrap().log_level(),
+        LogLevel::Debug
+    );
+}
+
+#[test]
+fn bad_log_level_is_a_problem_reported_with_the_others() {
+    let text = format!("follow_interval_ms = 1\n{AGENT}\n[log]\nlevel = \"loud\"\n");
+    let found = problems(&text, None);
+    assert_eq!(
+        found,
+        vec![
+            Problem::BadFollowInterval,
+            Problem::BadLogLevel {
+                value: "loud".to_owned()
+            }
+        ]
+    );
+    let message = found[1].to_string();
+    assert!(message.contains("log.level"), "{message}");
+    assert!(message.contains("error, warn, info, debug"), "{message}");
+}
+
+#[test]
+fn unknown_log_key_is_rejected() {
+    let text = format!("{AGENT}\n[log]\nfoo = 1\n");
     assert!(matches!(
         Config::parse(&text, None),
         Err(ConfigError::Toml { .. })

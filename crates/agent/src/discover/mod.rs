@@ -1,10 +1,10 @@
 //! `agent discover`: finds the allowlisted FireDaemon services, infers their log folders,
 //! grants the agent's account what it needs and writes `discovered.toml`.
 
-mod acl;
+pub(crate) mod acl;
 mod export;
 #[cfg(test)]
-mod fake;
+pub(crate) mod fake;
 #[cfg(test)]
 mod tests;
 

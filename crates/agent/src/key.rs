@@ -11,6 +11,7 @@ use ed25519_dalek::pkcs8::{
     DecodePrivateKey as _, EncodePrivateKey as _, spki::der::pem::LineEnding,
 };
 use ed25519_dalek::{Signer as _, SigningKey, VerifyingKey};
+use zeroize::Zeroizing;
 
 /// The key file's name in the config directory.
 pub const KEY_FILE: &str = "agent.key";
@@ -78,8 +79,10 @@ impl AgentKey {
             PrivateFileError::Io(e) => KeyError::Io(path.to_owned(), e),
             e @ PrivateFileError::Readable { .. } => KeyError::NotPrivate(e),
         })?;
-        let pem = std::fs::read_to_string(path).map_err(|e| KeyError::Io(path.to_owned(), e))?;
-        SigningKey::from_pkcs8_pem(&pem)
+        let pem = std::fs::read_to_string(path)
+            .map(Zeroizing::new)
+            .map_err(|e| KeyError::Io(path.to_owned(), e))?;
+        SigningKey::from_pkcs8_pem(pem.as_str())
             .map(Self)
             .map_err(|e| KeyError::Format(path.to_owned(), e.to_string()))
     }
@@ -103,6 +106,27 @@ impl AgentKey {
             io::ErrorKind::AlreadyExists => KeyError::Exists(path.to_owned()),
             _ => KeyError::Io(path.to_owned(), e),
         })
+    }
+
+    /// Loads the key at `path`, or creates it there if it doesn't exist. Never replaces an
+    /// existing key. The flag says whether it was created.
+    ///
+    /// # Errors
+    /// As [`AgentKey::generate`], [`AgentKey::save_new`] and [`AgentKey::load`].
+    pub fn load_or_create(path: &Path) -> Result<(Self, bool), KeyError> {
+        if path
+            .try_exists()
+            .map_err(|e| KeyError::Io(path.to_owned(), e))?
+        {
+            return Ok((Self::load(path)?, false));
+        }
+        // Created by someone else in between: load theirs.
+        let key = Self::generate()?;
+        match key.save_new(path, false) {
+            Ok(()) => Ok((key, true)),
+            Err(KeyError::Exists(_)) => Ok((Self::load(path)?, false)),
+            Err(e) => Err(e),
+        }
     }
 
     /// The public key as tss-page expects it: `ed25519:<base64 of the 32 bytes>`.
@@ -193,6 +217,32 @@ mod tests {
         assert!(matches!(err, KeyError::Exists(_)));
         assert!(err.to_string().contains("--force"));
         assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn load_or_create_creates_once_then_keeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(KEY_FILE);
+        let (first, created) = AgentKey::load_or_create(&path).unwrap();
+        assert!(created);
+        let bytes = std::fs::read(&path).unwrap();
+        let (again, created) = AgentKey::load_or_create(&path).unwrap();
+        assert!(!created);
+        assert_eq!(again.public_line(), first.public_line());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn load_or_create_reports_a_bad_existing_key() {
+        // An existing file is loaded, never replaced, even when it isn't a key.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(KEY_FILE);
+        crate::key::private_file::create(&path, b"not a key").unwrap();
+        assert!(matches!(
+            AgentKey::load_or_create(&path),
+            Err(KeyError::Format(..))
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), b"not a key");
     }
 
     #[cfg(unix)]

@@ -86,7 +86,7 @@ pub async fn monitored_with(setup: impl FnOnce(&MockHost)) -> Monitored {
     let config = config();
     let topo = Arc::new(Topology::from_config(&config));
     let (pushes, rx) = broadcast::channel(1024);
-    let monitor = monitor::spawn(
+    let (monitor, _task) = monitor::spawn(
         Arc::new(host.clone()),
         Arc::clone(&topo),
         config.allowlist().clone(),
@@ -177,7 +177,7 @@ pub async fn controlled_with(setup: impl FnOnce(&MockHost)) -> Controlled {
         m.pushes.clone(),
         AuditLog::open(&audit).unwrap(),
     );
-    let registry = Registry::spawn(
+    let (registry, _tasks) = Registry::spawn(
         Arc::new(m.host.clone()),
         Arc::clone(&m.topo),
         &config(),

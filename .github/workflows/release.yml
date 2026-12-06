@@ -1,0 +1,60 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: build and publish
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      # Link the MSVC runtime statically so the host needs no VC++ redistributable.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # rustup is preinstalled; this installs the toolchain pinned in rust-toolchain.toml.
+      - run: rustup toolchain install
+      - name: Check that the tag matches the agent version
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $tagVersion = ($env:TAG -replace '^v', '') -replace '-.*$', ''
+          $meta = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          $pkgVersion = ($meta.packages | Where-Object { $_.name -eq 'agent' }).version
+          if (-not $pkgVersion) { throw "package 'agent' not found" }
+          $pkgVersion = $pkgVersion -replace '-.*$', ''
+          if ($tagVersion -ne $pkgVersion) {
+            throw "tag $env:TAG does not match the agent version $pkgVersion"
+          }
+      # An explicit target keeps +crt-static off the build scripts and proc macros.
+      - run: cargo build -p agent --release --locked --target x86_64-pc-windows-msvc
+      - name: Package
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $zip = "tss-gameserver-agent-$env:TAG-windows-x64.zip"
+          New-Item -ItemType Directory -Path stage, stage/docs | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/tss-gameserver-agent.exe, README.md -Destination stage
+          # Keep docs/ as a folder so the links in README.md and install.md resolve.
+          Copy-Item docs/install.md, docs/smoke-checklist.md -Destination stage/docs
+          if (Test-Path LICENSE) { Copy-Item LICENSE -Destination stage }
+          Compress-Archive -Path stage/* -DestinationPath $zip
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText("$zip.sha256", "$hash  $zip`n")
+      - name: Create the release
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $zip = "tss-gameserver-agent-$env:TAG-windows-x64.zip"
+          $flags = @()
+          if ($env:TAG.Contains('-')) { $flags += '--prerelease' }
+          gh release create $env:TAG --generate-notes @flags $zip "$zip.sha256"
