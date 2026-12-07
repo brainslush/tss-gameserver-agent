@@ -1360,6 +1360,45 @@ pub fn plan_expand(
     (out, None)
 }
 
+/// Every entry of `from..=to`, of every group, paged: `page.cursor` is an entry index (the
+/// range starts at `from` when it is absent or before it), `page.limit` counts entries. Each
+/// comes with its place, and the cursor of the next page.
+///
+/// `to` is cut to the entries indexed. An empty range (`from > to`, or `from` past the end)
+/// and a cursor outside the range give an empty page with no next.
+#[must_use]
+pub fn plan_entries(
+    index: &FileIndex,
+    from: u64,
+    to: u64,
+    page: Page,
+) -> (Vec<(u64, Located)>, Option<u64>) {
+    let limit = limit_of(page);
+    let end = to.saturating_add(1).min(index.len());
+    let start = page.cursor.unwrap_or(from).max(from);
+    if start >= end {
+        return (Vec::new(), None);
+    }
+    let taken = end.min(start.saturating_add(limit as u64));
+    let out = (start..taken)
+        .filter_map(|i| Some((i, index.locate(i)?)))
+        .collect();
+    (out, (taken < end).then_some(taken))
+}
+
+/// The milestones of the file, ascending by entry: `ServerStart` at entry 0 for a
+/// non-empty server log, then the index's, as the timeline shows them. The handler reads
+/// their times.
+#[must_use]
+pub fn milestone_marks(index: &FileIndex, server: bool) -> Vec<(Milestone, u64)> {
+    let mut marks = Vec::new();
+    if server && !index.is_empty() {
+        marks.push((Milestone::ServerStart, 0));
+    }
+    marks.extend(index.milestones().iter().map(|&(i, m)| (m, i)));
+    marks
+}
+
 #[cfg(test)]
 mod tests {
     use agent_protocol::PageLimit;
@@ -1403,6 +1442,91 @@ mod tests {
             index.make_sparse();
         }
         index
+    }
+
+    /// 1200 entries: a storm of one group, then other groups and two milestones.
+    fn mixed(sparse: bool) -> FileIndex {
+        let mut kinds = vec![2u8; 700];
+        kinds.extend((0..500).map(|i| [0u8, 1, 3][i % 3]));
+        kinds.extend([4, 5]);
+        index_of(&kinds, sparse)
+    }
+
+    #[test]
+    fn entries_cover_every_group_in_range() {
+        for sparse in [false, true] {
+            let index = mixed(sparse);
+            let (from, to) = (10, index.len() - 1);
+            let mut seen = Vec::new();
+            let mut cursor = None;
+            loop {
+                let (got, next) = plan_entries(&index, from, to, page(cursor, 500));
+                assert!(got.len() <= 500);
+                for (i, at) in &got {
+                    assert_eq!(index.locate(*i).unwrap(), *at);
+                }
+                seen.extend(got.iter().map(|&(i, _)| i));
+                match next {
+                    Some(n) => cursor = Some(n),
+                    None => break,
+                }
+            }
+            assert_eq!(seen, (from..=to).collect::<Vec<_>>(), "sparse: {sparse}");
+        }
+    }
+
+    #[test]
+    fn entries_stop_at_to_and_clamp() {
+        let index = mixed(false);
+        let (got, next) = plan_entries(&index, 5, 8, page(None, 500));
+        assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), [5, 6, 7, 8]);
+        assert_eq!(next, None);
+        let (got, next) = plan_entries(&index, 5, 8, page(None, 2));
+        assert_eq!(got.len(), 2);
+        assert_eq!(next, Some(7));
+        let (got, next) = plan_entries(&index, index.len() - 2, u64::MAX, page(None, 500));
+        assert_eq!(got.len(), 2);
+        assert_eq!(next, None);
+        // A cursor before `from` starts at `from`.
+        let (got, _) = plan_entries(&index, 5, 8, page(Some(1), 500));
+        assert_eq!(got[0].0, 5);
+    }
+
+    #[test]
+    fn entries_past_the_end_are_empty() {
+        let index = mixed(false);
+        let end = index.len();
+        for (from, to, cursor) in [
+            (end, end + 5, None),
+            (end + 1, u64::MAX, None),
+            (9, 3, None),
+            (0, 8, Some(9)),
+            (0, 8, Some(end + 3)),
+        ] {
+            let (got, next) = plan_entries(&index, from, to, page(cursor, 500));
+            assert!(got.is_empty(), "{from} {to} {cursor:?}");
+            assert_eq!(next, None);
+        }
+    }
+
+    #[test]
+    fn milestone_marks_start_with_server_start() {
+        let index = mixed(false);
+        let with = milestone_marks(&index, true);
+        assert_eq!(with[0], (Milestone::ServerStart, 0));
+        assert_eq!(
+            with[1..],
+            index
+                .milestones()
+                .iter()
+                .map(|&(i, m)| (m, i))
+                .collect::<Vec<_>>()
+        );
+        assert!(with.len() >= 2);
+        assert!(with.windows(2).all(|w| w[0].1 <= w[1].1));
+        assert_eq!(milestone_marks(&index, false).len(), with.len() - 1);
+        let empty = index_of(&[], false);
+        assert_eq!(milestone_marks(&empty, true).len(), 0);
     }
 
     fn visible(index: &FileIndex, filter: &Filter, i: u64) -> bool {
