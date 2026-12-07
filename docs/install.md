@@ -44,13 +44,14 @@ All commands accept `--config-dir DIR`, before or after the command name. Use it
    [allowlist]
    match = "glob"
    include = ["TSS*"]
+   exclude = ["tss-gameserver-agent"]
 
    [instances.example]
    label = "Example"
    server = "Example Server"
    headless = ["Example-HC1"]
    ```
-   `site_url` and `[allowlist]` are required. Unknown keys are rejected. Optional keys: `follow_interval_ms`, `[rate_limits]` (`per_service_per_minute`, `global_per_minute`), `[logs] memory_mib`, `[patterns]` and `[log] level` (`error`, `warn`, `info` or `debug`; default `info`). See `fixtures/config/agent.toml` in the repository for a fuller example.
+   Patterns match the service name case-insensitively, so `TSS*` also matches the agent's own service, `tss-gameserver-agent`: exclude it, or `discover` lists it as skipped. `site_url` and `[allowlist]` are required. Unknown keys are rejected. Optional keys: `follow_interval_ms`, `[rate_limits]` (`per_service_per_minute`, `global_per_minute`), `[logs] memory_mib`, `[patterns]` and `[log] level` (`error`, `warn`, `info` or `debug`; default `info`). See `fixtures/config/agent.toml` in the repository for a fuller example.
 5. Read what discover would change, then apply it:
    ```powershell
    cd "C:\Program Files\tss-gameserver-agent"
