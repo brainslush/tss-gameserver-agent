@@ -97,12 +97,15 @@ pub enum Request {
         #[serde(default)]
         filter: Filter,
         page: Page,
+        /// Which way the page runs from `page.cursor`; ignored with an `anchor`.
         #[serde(default)]
         direction: Direction,
-        /// Centre the page on this place instead of starting at `page.cursor`.
+        /// Centre the page on this place instead of starting at `page.cursor`: the page holds
+        /// the anchor's row, marked by [`TimelinePage::anchor_row`], with rows before it.
         #[serde(default)]
         anchor: Option<Anchor>,
-        /// Rows of context before the anchor.
+        /// Rows of context before the anchor's row, within `page.limit`; ignored without an
+        /// `anchor`.
         #[serde(default)]
         before: u32,
     },
@@ -175,6 +178,8 @@ pub enum Response {
     Timeline {
         page: TimelinePage,
     },
+    /// The answer to [`Request::Milestones`]: every milestone of the file, ascending by
+    /// entry, `ServerStart` first for a server's log.
     Milestones {
         marks: Vec<MilestoneMark>,
     },
@@ -194,7 +199,8 @@ pub enum Response {
     },
     Tailing {
         subscription: SubscriptionId,
-        /// Index of the first entry the subscription will push.
+        /// Index of the first entry the subscription will push: entries before it are read
+        /// with [`Request::Entries`]. `None` while the file is still being indexed.
         #[serde(default)]
         from: Option<u64>,
     },

@@ -72,14 +72,13 @@ where
                 | Request::Problems { .. }
                 | Request::Timeline { .. }
                 | Request::Expand { .. }
+                | Request::Entries { .. }
+                | Request::Milestones { .. }
                 | Request::Search { .. }
                 | Request::Raw { .. }
                 | Request::Tail { .. }
                 | Request::Untail { .. }) => logs.handle(request).await,
-                // Task 5 answers Entries and Milestones.
-                Request::Entries { .. } | Request::Milestones { .. } | Request::Unknown => {
-                    Response::Unsupported
-                }
+                Request::Unknown => Response::Unsupported,
             }
         }
     }

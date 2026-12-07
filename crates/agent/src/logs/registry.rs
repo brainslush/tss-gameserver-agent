@@ -15,7 +15,7 @@
 //!   index is dropped, then the largest dense current index turns sparse.
 //! - **Failures** other than a deletion (access denied, I/O errors, panics) fail only that
 //!   attempt: the file stays listed, its tails go on, and the next request (or, for a current
-//!   file, a later tick) tries again. Requests waiting on it answer [`LogError::Timeout`].
+//!   file, a later tick) tries again. Requests waiting on it answer [`LogError::Unreadable`].
 //!
 //! **Locks.** The registry's map is a mutex held only to look up or swap. A current index
 //! sits behind an [`RwLock`] that the updater write-locks only to push one chunk of entries;
@@ -227,12 +227,12 @@ impl Failure {
         }
     }
 
-    /// What a request hears: `FileGone` for a deleted file, else `Timeout` (asking again
-    /// tries again).
+    /// What a request hears: `FileGone` for a deleted file, else `Unreadable` (the file
+    /// can't be opened or indexed; asking again tries again).
     fn to_wire(self) -> LogError {
         match self {
             Self::Gone => LogError::FileGone,
-            Self::Failed => LogError::Timeout,
+            Self::Failed => LogError::Unreadable,
         }
     }
 }
@@ -327,8 +327,8 @@ impl<H: HostBackend> Opened<H> {
     /// Opens the file for this request. Blocks: call on a blocking thread.
     ///
     /// # Errors
-    /// [`LogError::FileGone`] when the file was deleted; [`LogError::Timeout`] when it can't
-    /// be opened otherwise (asking again tries again).
+    /// [`LogError::FileGone`] when the file was deleted; [`LogError::Unreadable`] when it
+    /// can't be opened otherwise (access denied; asking again tries again).
     pub fn source(&self) -> Result<HostSource<H::File>, LogError> {
         self.ctx().open().map_err(Failure::to_wire)
     }
@@ -455,12 +455,18 @@ struct BuildJob<H: HostBackend> {
 struct State<H: HostBackend> {
     slots: BTreeMap<LogKey, Slot<H>>,
     sources: BTreeMap<SourceKey, Listing>,
-    subs: BTreeMap<SubscriptionId, LogKey>,
+    subs: BTreeMap<SubscriptionId, Sub>,
     gone: VecDeque<LogKey>,
     next_build: u64,
     /// The LRU clock: one tick per open.
     clock: u64,
     cap: usize,
+}
+
+/// A tail subscription: its file, and the first entry it is pushed.
+struct Sub {
+    key: LogKey,
+    from: u64,
 }
 
 impl<H: HostBackend> State<H> {
@@ -490,7 +496,7 @@ impl<H: HostBackend> State<H> {
         let ended: Vec<SubscriptionId> = self
             .subs
             .iter()
-            .filter(|(_, k)| *k == key)
+            .filter(|(_, sub)| sub.key == *key)
             .map(|(id, _)| *id)
             .collect();
         ended
@@ -723,8 +729,8 @@ where
     ///   in its fresh listing (and wasn't deleted lately);
     /// - [`LogError::FileGone`]: the file was deleted;
     /// - [`LogError::Indexing`]: the build isn't done within [`INDEXING_WAIT`]; ask again;
-    /// - [`LogError::Timeout`]: the build failed other than by a deletion (access denied, an
-    ///   I/O error, a panic); asking again builds it again.
+    /// - [`LogError::Unreadable`]: the build failed other than by a deletion (access denied,
+    ///   an I/O error, a panic); asking again builds it again.
     pub async fn open(&self, key: &LogKey) -> Result<Opened<H>, LogError> {
         let Resolved {
             path,
@@ -777,7 +783,7 @@ where
     ///
     /// # Errors
     /// [`LogError::NotFound`] and [`LogError::FileGone`] as [`open`](Self::open);
-    /// [`LogError::Timeout`] when the file can't be opened other than by a deletion.
+    /// [`LogError::Unreadable`] when the file can't be opened other than by a deletion.
     pub async fn open_file(&self, key: &LogKey) -> Result<HostSource<H::File>, LogError> {
         let Resolved {
             path,
@@ -823,12 +829,20 @@ where
     /// [`drop_subscriptions`](Self::drop_subscriptions). An old file never grows: its tail
     /// stays quiet until the file is deleted.
     ///
+    /// With the subscription comes the index of the first entry it is pushed: the length of
+    /// the file's index, read under the map's lock as the subscription is inserted. The
+    /// updater pushes entries into the index before it sends them to the tails under that
+    /// lock, so an entry is either in the index before `from` or sent to the subscription;
+    /// the tail skips what lies before `from`, so its first push starts exactly there.
+    /// `None` while the file has no index (it is being built, or never was): the pushes then
+    /// start where the build ends.
+    ///
     /// # Errors
     /// [`LogError::NotFound`] for a file the registry's listing doesn't have,
     /// [`LogError::FileGone`] for one deleted lately. That listing is the one of the last
     /// directory event, not a fresh one: a file created just before its event arrives briefly
     /// answers `NotFound`.
-    pub fn subscribe(&self, key: &LogKey) -> Result<SubscriptionId, LogError> {
+    pub fn subscribe(&self, key: &LogKey) -> Result<(SubscriptionId, Option<u64>), LogError> {
         if self.source_of(&key.service, key.kind).is_none() {
             return Err(LogError::NotFound);
         }
@@ -844,9 +858,21 @@ where
                 LogError::NotFound
             });
         }
+        // The index's read lock under the map's lock: the updater never holds the index's
+        // write lock while it waits for the map.
+        let from = match st.slots.get(key) {
+            Some(Slot::Ready { file, .. }) => Some(file.with_index(FileIndex::len)),
+            _ => None,
+        };
         let id = SubscriptionId::new(self.next_sub.fetch_add(1, AtomicOrdering::Relaxed));
-        st.subs.insert(id, key.clone());
-        Ok(id)
+        st.subs.insert(
+            id,
+            Sub {
+                key: key.clone(),
+                from: from.unwrap_or(0),
+            },
+        );
+        Ok((id, from))
     }
 
     /// Ends a subscription; whether it existed.
@@ -1543,7 +1569,7 @@ where
         ended: Option<TailEnd>,
     ) {
         if ended.is_none()
-            && (entries.is_empty() || !lock(&self.state).subs.values().any(|k| k == key))
+            && (entries.is_empty() || !lock(&self.state).subs.values().any(|s| s.key == *key))
         {
             return;
         }
@@ -1564,14 +1590,28 @@ where
             .filter_map(|((i, e), g)| Some(to_wire_entry(*i, e, g.as_ref()?, zone)))
             .collect();
         let chunks = split_tail(wire);
-        // Sent under the map's lock, so no tail follows the push that ended it.
+        // Sent under the map's lock, so no tail follows the push that ended it, and each
+        // subscription gets what lies from its `from` on.
         let mut st = lock(&self.state);
-        for (subscription, k) in &st.subs {
-            if k == key {
-                for chunk in &chunks {
+        for (subscription, sub) in &st.subs {
+            if sub.key != *key {
+                continue;
+            }
+            for chunk in &chunks {
+                let entries: Vec<wire::Entry> =
+                    if chunk.first().is_some_and(|e| e.index >= sub.from) {
+                        chunk.clone()
+                    } else {
+                        chunk
+                            .iter()
+                            .filter(|e| e.index >= sub.from)
+                            .cloned()
+                            .collect()
+                    };
+                if !entries.is_empty() {
                     let _ = self.pushes.send(Push::Tail {
                         subscription: *subscription,
-                        entries: chunk.clone(),
+                        entries,
                     });
                 }
             }

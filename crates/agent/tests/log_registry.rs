@@ -548,7 +548,7 @@ async fn rotation_ends_tail_with_next() {
     let mut s = setup().await;
     settle(&s.registry).await;
     let old = hc2(HC2_CURRENT);
-    let sub = s.registry.subscribe(&old).unwrap();
+    let sub = s.registry.subscribe(&old).unwrap().0;
     s.host.start(&id("TSS-HC2")).unwrap();
     let push = next_push(
         &mut s.rx,
@@ -581,7 +581,7 @@ async fn deletion_drops_slot_and_ends_tail() {
     let mut s = setup().await;
     settle(&s.registry).await;
     let gone = hc2(HC2_CURRENT);
-    let sub = s.registry.subscribe(&gone).unwrap();
+    let sub = s.registry.subscribe(&gone).unwrap().0;
     s.host.delete(&path(HC2_DIR, HC2_CURRENT)).unwrap();
     let push = next_push(
         &mut s.rx,
@@ -615,7 +615,7 @@ async fn updater_pushes_grouped_entries() {
     let mut s = setup().await;
     settle(&s.registry).await;
     let k = hc2(HC2_CURRENT);
-    let sub = s.registry.subscribe(&k).unwrap();
+    let sub = s.registry.subscribe(&k).unwrap().0;
     let start = s
         .registry
         .open(&k)
@@ -761,7 +761,7 @@ async fn rotation_tails_every_entry_before_it_ends() {
         .await
         .unwrap()
         .with_index(FileIndex::len);
-    let sub = s.registry.subscribe(&k).unwrap();
+    let sub = s.registry.subscribe(&k).unwrap().0;
     // Written since the last tick, then the server starts a new RPT before the next one.
     let texts: Vec<String> = (0..5).map(|i| format!("last words {i}")).collect();
     s.host
@@ -804,7 +804,7 @@ async fn subscribing_during_an_update_misses_nothing() {
         .unwrap();
     tokio::time::advance(Duration::from_secs(1)).await;
     s.gate.until_held().await;
-    let sub = s.registry.subscribe(&k).unwrap();
+    let sub = s.registry.subscribe(&k).unwrap().0;
     s.gate.release();
     let mut got = Vec::new();
     while got.len() < texts.len() {
@@ -885,7 +885,7 @@ async fn a_panicking_update_keeps_following() {
     let mut s = setup().await;
     settle(&s.registry).await;
     let k = hc2(HC2_CURRENT);
-    let sub = s.registry.subscribe(&k).unwrap();
+    let sub = s.registry.subscribe(&k).unwrap().0;
     s.gate.panic_next_read(HC2_CURRENT);
     let file = path(HC2_DIR, HC2_CURRENT);
     s.host.append(&file, &lines(&["one".into()])).unwrap();
@@ -913,7 +913,7 @@ async fn a_refused_open_is_not_a_deletion() {
     let mut s = setup().await;
     settle(&s.registry).await;
     let k = hc1(HC1_OLD_A);
-    let sub = s.registry.subscribe(&k).unwrap();
+    let sub = s.registry.subscribe(&k).unwrap().0;
     s.gate.deny_next_open(HC1_OLD_A);
     let first = s.registry.open(&k).await;
     assert!(
@@ -937,7 +937,7 @@ async fn deleting_an_unindexed_old_file_ends_its_tail() {
     let mut s = setup().await;
     settle(&s.registry).await;
     let k = hc1(HC1_OLD_C);
-    let sub = s.registry.subscribe(&k).unwrap();
+    let sub = s.registry.subscribe(&k).unwrap().0;
     assert_eq!(state_of(&s.registry, &k), None, "never indexed");
     s.host.delete(&path(HC1_DIR, HC1_OLD_C)).unwrap();
     let push = next_push(

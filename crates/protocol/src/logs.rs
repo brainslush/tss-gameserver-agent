@@ -123,8 +123,10 @@ impl Page {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Direction {
+    /// The page starts at `cursor` (the start of the file without one).
     #[default]
     Forward,
+    /// The page ends right before `cursor`, or at the end of the file without one.
     Backward,
 }
 
@@ -132,7 +134,10 @@ pub enum Direction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "anchor", rename_all = "snake_case")]
 pub enum Anchor {
+    /// The entry with this index.
     Index { index: u64 },
+    /// The first entry at or after this time. Past the last entry, the page ends at the end
+    /// of the file and has no anchor row.
     Time { at: UnixMillis },
 }
 
@@ -314,7 +319,8 @@ pub enum LogError {
         message: String,
     },
     Timeout,
-    /// The file's index could not be built.
+    /// The file can't be opened or its index could not be built (access denied, an I/O
+    /// error); asking again tries again.
     Unreadable,
     /// The file's index isn't ready yet; ask again shortly.
     Indexing {
