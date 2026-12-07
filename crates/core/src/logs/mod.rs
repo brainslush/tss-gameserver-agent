@@ -12,8 +12,9 @@ pub mod source;
 pub use addressing::{GameRun, Listed, LogFile, LogSource};
 pub use entry::{Entry, EntryKind, MAX_TEXT, ScriptError};
 pub use queries::{
-    NeedsScan, PlannedRow, RangeScan, TimelinePlan, Zone, fill_timeline, plan_expand,
-    plan_timeline, problems, problems_from_entries, problems_from_groups, to_wire_entry,
+    NeedsScan, PlannedRow, RangeScan, TimeHit, TimelinePlan, Zone, fill_timeline, plan_expand,
+    plan_timeline, plan_timeline_around, plan_timeline_back, problems, problems_from_entries,
+    problems_from_groups, resolve_time, to_wire_entry,
 };
 pub use reader::{EntryParser, MAX_RECORD, ResumePoint};
 pub use redact::{LineMasker, dangling, redact};

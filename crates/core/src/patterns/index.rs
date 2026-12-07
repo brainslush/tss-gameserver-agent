@@ -467,6 +467,12 @@ impl FileIndex {
         (!self.sparse).then_some(self.times.as_slice())
     }
 
+    /// The latest time of any entry, kept in sparse mode too.
+    #[must_use]
+    pub fn latest(&self) -> Option<LocalSecs> {
+        self.stats.iter().filter_map(|s| s.last).max()
+    }
+
     /// The index dropped its per-entry offsets and times to stay in its memory budget.
     #[must_use]
     pub fn is_sparse(&self) -> bool {

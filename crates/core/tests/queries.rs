@@ -5,8 +5,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
 use agent_core::logs::{
-    Entry, EntryParser, MemSource, NeedsScan, PlannedRow, RangeScan, TimelinePlan, Zone,
-    fill_timeline, plan_expand, plan_timeline, problems, problems_from_entries, read_entries,
+    Entry, EntryParser, MemSource, NeedsScan, PlannedRow, RangeScan, TimeHit, TimelinePlan, Zone,
+    fill_timeline, plan_expand, plan_timeline, plan_timeline_around, plan_timeline_back, problems,
+    problems_from_entries, read_entries, resolve_time,
 };
 use agent_core::patterns::{CHECKPOINT_EVERY, FileIndex, GroupStats, Located, PatternsConfig};
 use agent_core::time::LocalSecs;
@@ -1039,4 +1040,303 @@ fn folded_rows_carry_template_and_severity() {
         }
     }
     assert!(folded > 0, "no folded rows on the page");
+}
+
+// ---- Backwards and around an anchor -----------------------------------------------------
+
+/// The first and one past the last entry of [`storm`]'s run of errors.
+const STORM: (u64, u64) = (3, 43);
+
+/// A storm of 40 errors of one shape between a few other lines, a milestone before it.
+fn storm() -> Vec<u8> {
+    let mut records = vec![
+        "player 1 connected".to_owned(),
+        "mission loaded in 10 ms".to_owned(),
+        "Connected to Steam servers".to_owned(),
+    ];
+    records.extend((0..STORM.1 - STORM.0).map(|i| format!("Error: object {i} not found")));
+    records.extend(
+        [
+            "player 2 connected",
+            "heartbeat 1",
+            "player 3 connected",
+            "heartbeat 2",
+            "mission loaded in 20 ms",
+        ]
+        .map(str::to_owned),
+    );
+    lines(&records.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+/// Every row `plan_timeline` gives, paged forward from the start at `limit`.
+fn forward_all(index: &FileIndex, filter: &Filter, limit: u32) -> Vec<PlannedRow> {
+    let mut rows = Vec::new();
+    let mut cursor = None;
+    loop {
+        let p = plan_timeline(index, filter, true, page(cursor, limit), zone());
+        rows.extend(p.rows);
+        match p.next {
+            Some(n) => cursor = Some(n),
+            None => return rows,
+        }
+    }
+}
+
+#[test]
+fn back_page_from_the_end_shows_the_last_rows() {
+    let bytes = storm();
+    let index = index(&steady(), &bytes, None);
+    let storm_group = index.group_of(STORM.0).unwrap();
+    assert_eq!(index.group_of(STORM.1 - 1), Some(storm_group));
+    let all = forward_all(&index, &Filter::default(), 3);
+    let back = plan_timeline_back(&index, &Filter::default(), true, page(None, 5), zone());
+    assert_eq!(back.rows.len(), 5);
+    assert_eq!(back.rows.last(), all.last());
+    assert_eq!(back.rows[..], all[all.len() - 5..]);
+    assert_eq!(back.next, None);
+    assert_eq!(back.prev, Some(back.rows[0].start()));
+    assert_eq!(back.anchor_row, None);
+    // Paged back to the start: the same rows, the storm one row.
+    let mut pages = Vec::new();
+    let mut cursor = None;
+    loop {
+        let p = plan_timeline_back(&index, &Filter::default(), true, page(cursor, 2), zone());
+        assert!(p.rows.len() <= 2, "{:?}", p.rows);
+        assert_eq!(p.next, cursor);
+        pages.push(p.rows);
+        match p.prev {
+            Some(s) => cursor = Some(s),
+            None => break,
+        }
+    }
+    let walked: Vec<PlannedRow> = pages.into_iter().rev().flatten().collect();
+    assert_eq!(walked, all);
+    assert!(walked.contains(&PlannedRow::Folded {
+        group: storm_group,
+        count: STORM.1 - STORM.0,
+        first_index: STORM.0,
+        last_index: STORM.1 - 1,
+    }));
+}
+
+#[test]
+fn forward_pages_know_what_lies_before() {
+    let bytes = storm();
+    let index = index(&steady(), &bytes, None);
+    let first = plan_timeline(&index, &Filter::default(), true, page(None, 3), zone());
+    assert_eq!(first.prev, None);
+    let second = plan_timeline(
+        &index,
+        &Filter::default(),
+        true,
+        page(first.next, 3),
+        zone(),
+    );
+    assert_eq!(second.prev, Some(second.rows[0].start()));
+    // Filtered to the heartbeats from entry 10: the milestone (its entry hidden) still lies
+    // before them; from the start it is the first row.
+    let hb = index.group_of(STORM.1 + 1).unwrap();
+    let filter = Filter {
+        groups: vec![hb],
+        ..Filter::default()
+    };
+    let p = plan_timeline(&index, &filter, false, page(Some(10), 3), zone());
+    assert_eq!(p.rows[0].start(), STORM.1 + 1);
+    assert_eq!(p.prev, Some(STORM.1 + 1));
+    let p = plan_timeline(&index, &filter, false, page(None, 3), zone());
+    assert_eq!(p.rows[0], PlannedRow::Milestone(Milestone::InBrowser, 2));
+    assert_eq!(p.prev, None);
+}
+
+#[test]
+fn anchor_inside_a_run_starts_its_row() {
+    let bytes = storm();
+    let index = index(&steady(), &bytes, None);
+    let g = index.group_of(STORM.0).unwrap();
+    let anchor = STORM.0 + 20;
+    let plan = plan_timeline_around(
+        &index,
+        &Filter::default(),
+        true,
+        anchor,
+        3,
+        page(None, 10),
+        zone(),
+    );
+    assert_eq!(plan.anchor_row, Some(3));
+    assert_eq!(
+        plan.rows[3],
+        PlannedRow::Folded {
+            group: g,
+            count: STORM.1 - anchor,
+            first_index: anchor,
+            last_index: STORM.1 - 1,
+        }
+    );
+    // The part of the run before the anchor is a row of its own, right before it.
+    assert_eq!(
+        plan.rows[2],
+        PlannedRow::Folded {
+            group: g,
+            count: anchor - STORM.0,
+            first_index: STORM.0,
+            last_index: anchor - 1,
+        }
+    );
+    // Three rows before, the anchor's, then the five rows to the end.
+    assert_eq!(plan.rows.len(), 9);
+    assert_eq!(plan.prev, Some(plan.rows[0].start()));
+    assert_eq!(plan.next, None);
+    assert!(plan.reads.iter().any(|&(i, _)| i == anchor));
+}
+
+#[test]
+fn anchor_on_a_hidden_entry_lands_on_the_next_visible_row() {
+    let bytes = storm();
+    let index = index(&steady(), &bytes, None);
+    let hb = index.group_of(STORM.1 + 1).unwrap();
+    // Entry `STORM.1` (player 2) is hidden; the heartbeats fold across player 3.
+    let plan = plan_timeline_around(
+        &index,
+        &group_filter(hb),
+        false,
+        STORM.1,
+        3,
+        page(None, 10),
+        zone(),
+    );
+    assert_eq!(
+        plan.rows,
+        [
+            PlannedRow::Milestone(Milestone::InBrowser, 2),
+            PlannedRow::Folded {
+                group: hb,
+                count: 2,
+                first_index: STORM.1 + 1,
+                last_index: STORM.1 + 3,
+            },
+        ]
+    );
+    assert_eq!(plan.anchor_row, Some(1));
+    assert_eq!(plan.prev, None);
+    assert_eq!(plan.next, None);
+}
+
+#[test]
+fn anchor_rows_stay_within_the_limit() {
+    let bytes = storm();
+    let index = index(&steady(), &bytes, None);
+    // `before` past the limit: one row is kept for the anchor's.
+    let plan = plan_timeline_around(
+        &index,
+        &Filter::default(),
+        true,
+        STORM.1,
+        9,
+        page(None, 4),
+        zone(),
+    );
+    assert_eq!(plan.rows.len(), 4);
+    assert_eq!(plan.anchor_row, Some(3));
+    assert_eq!(plan.rows[3].start(), STORM.1);
+    assert_eq!(plan.next, Some(STORM.1 + 1));
+    // No context asked for.
+    let plan = plan_timeline_around(
+        &index,
+        &Filter::default(),
+        true,
+        STORM.1,
+        0,
+        page(None, 4),
+        zone(),
+    );
+    assert_eq!(plan.anchor_row, Some(0));
+    assert_eq!(plan.rows[0].start(), STORM.1);
+    assert_eq!(plan.prev, Some(STORM.1));
+    // An anchor on a milestone's entry: the milestone and its row come whole, before the
+    // context.
+    let plan = plan_timeline_around(
+        &index,
+        &Filter::default(),
+        true,
+        2,
+        5,
+        page(None, 2),
+        zone(),
+    );
+    assert_eq!(plan.anchor_row, Some(0));
+    assert_eq!(plan.rows[0], PlannedRow::Milestone(Milestone::InBrowser, 2));
+    assert_eq!(plan.rows.len(), 2);
+    assert_eq!(plan.prev, Some(2));
+}
+
+#[test]
+fn anchor_past_the_end_has_no_anchor_row() {
+    let bytes = storm();
+    let index = index(&steady(), &bytes, None);
+    let all = forward_all(&index, &Filter::default(), 500);
+    let plan = plan_timeline_around(
+        &index,
+        &Filter::default(),
+        true,
+        index.len() + 7,
+        3,
+        page(None, 10),
+        zone(),
+    );
+    assert_eq!(plan.anchor_row, None);
+    assert_eq!(plan.rows[..], all[all.len() - 3..]);
+    assert_eq!(plan.next, None);
+}
+
+#[test]
+fn resolve_time_dense_is_exact() {
+    let bytes = timed(3000);
+    let all = entries(&bytes, anchor());
+    let dense = index(&steady(), &bytes, anchor());
+    let t = all[1100].at.unwrap();
+    assert_eq!(resolve_time(&dense, t), TimeHit::Exact(1100));
+    // Between two entries: the later one.
+    assert_eq!(
+        resolve_time(&dense, LocalSecs(t.0 + 1)),
+        TimeHit::Exact(1101)
+    );
+    // Before every entry: the first.
+    assert_eq!(resolve_time(&dense, LocalSecs(0)), TimeHit::Exact(0));
+}
+
+#[test]
+fn resolve_time_sparse_gives_the_block() {
+    let bytes = timed(3000);
+    let all = entries(&bytes, anchor());
+    let mut sparse = index(&steady(), &bytes, anchor());
+    sparse.make_sparse();
+    let t = all[1100].at.unwrap();
+    let block = CHECKPOINT_EVERY..2 * CHECKPOINT_EVERY;
+    assert_eq!(resolve_time(&sparse, t), TimeHit::Block(block.clone()));
+    assert_eq!(
+        resolve_time(&sparse, LocalSecs(t.0 + 1)),
+        TimeHit::Block(block)
+    );
+    // The last block ends at the last entry.
+    let t = all[2500].at.unwrap();
+    assert_eq!(
+        resolve_time(&sparse, t),
+        TimeHit::Block(2 * CHECKPOINT_EVERY..3000)
+    );
+    assert_eq!(resolve_time(&sparse, LocalSecs(0)), TimeHit::Exact(0));
+}
+
+#[test]
+fn resolve_time_after_the_end() {
+    let bytes = timed(3000);
+    let all = entries(&bytes, anchor());
+    let last = all.last().unwrap().at.unwrap();
+    let mut index = index(&steady(), &bytes, anchor());
+    assert_eq!(resolve_time(&index, last), TimeHit::Exact(2999));
+    assert_eq!(resolve_time(&index, LocalSecs(last.0 + 1)), TimeHit::After);
+    index.make_sparse();
+    assert_eq!(resolve_time(&index, LocalSecs(last.0 + 1)), TimeHit::After);
+    let empty = FileIndex::new(&steady());
+    assert_eq!(resolve_time(&empty, last), TimeHit::After);
 }
