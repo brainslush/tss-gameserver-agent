@@ -202,7 +202,9 @@ pub enum Response {
     },
     Tailing {
         subscription: SubscriptionId,
-        /// Index of the first entry the subscription will push; `None` when the file has no index yet (never opened, or still indexing), and the page relies on its own gap detection.
+        /// Index of the first entry the subscription will push; `None` when the file has no
+        /// index yet (never opened, or still indexing), and the page relies on its own gap
+        /// detection.
         #[serde(default)]
         from: Option<u64>,
     },
