@@ -547,6 +547,125 @@ fn fill_cuts_at_budget() {
     assert_eq!(rest.rows[0], full.rows[cut.rows.len()]);
 }
 
+/// Alternating shapes that never fold, a milestone and its entry every fifth record.
+fn marked(n: usize) -> Vec<u8> {
+    let records: Vec<String> = (0..n)
+        .map(|i| match i % 5 {
+            4 => "Connected to Steam servers".to_owned(),
+            k if k % 2 == 0 => format!("player {i} connected"),
+            _ => format!("mission loaded in {i} ms"),
+        })
+        .collect();
+    lines(&records.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+/// The entry index a page starting at `row` has as its cursor.
+fn row_start(row: &TimelineRow) -> u64 {
+    match row {
+        TimelineRow::Entry { entry } => entry.index,
+        TimelineRow::Folded { first_index, .. } => *first_index,
+        TimelineRow::Milestone { index, .. } => *index,
+        TimelineRow::Unknown => panic!("an unknown row"),
+    }
+}
+
+/// `plan` filled whole and at every budget from tiny to whole: each cut page within its
+/// budget, and `check` given the whole page, the cut one and the budget.
+fn fill_at_budgets(
+    index: &FileIndex,
+    bytes: &[u8],
+    plan: &TimelinePlan,
+    mut check: impl FnMut(&TimelinePage, &TimelinePage),
+) {
+    let read = read_plan(index, bytes, &plan.reads);
+    let groups = index.groups();
+    let full = fill_timeline(plan.clone(), &read, &groups, zone(), usize::MAX);
+    let whole = serde_json::to_vec(&full).unwrap().len();
+    let mut cut_any = false;
+    for budget in (400..whole + 300).step_by(97) {
+        let cut = fill_timeline(plan.clone(), &read, &groups, zone(), budget);
+        assert!(
+            serde_json::to_vec(&cut).unwrap().len() <= budget,
+            "{budget}"
+        );
+        cut_any |= cut.rows.len() < full.rows.len();
+        check(&full, &cut);
+    }
+    assert!(cut_any, "no budget cut the page");
+}
+
+/// Neither end of `cut` (a part of `full` starting at `at`) splits a milestone from its row.
+fn no_split_unit(full: &TimelinePage, cut: &TimelinePage, at: usize) {
+    let end = at + cut.rows.len();
+    if at > 0 && at < full.rows.len() {
+        assert_ne!(row_start(&full.rows[at - 1]), row_start(&full.rows[at]));
+    }
+    if end > at && end < full.rows.len() {
+        assert_ne!(row_start(&full.rows[end - 1]), row_start(&full.rows[end]));
+    }
+}
+
+#[test]
+fn back_page_over_the_budget_keeps_the_rows_nearest_the_cursor() {
+    let bytes = marked(200);
+    let index = index(&steady(), &bytes, None);
+    for cursor in [None, Some(150)] {
+        let plan = plan_timeline_back(&index, &Filter::default(), true, page(cursor, 60), zone());
+        fill_at_budgets(&index, &bytes, &plan, |full, cut| {
+            assert_ne!(cut.rows, []);
+            let at = full.rows.len() - cut.rows.len();
+            assert_eq!(cut.rows[..], full.rows[at..], "the rows nearest the cursor");
+            no_split_unit(full, cut, at);
+            assert_eq!(cut.next, full.next);
+            assert_eq!(cut.anchor_row, None);
+            let first = row_start(&cut.rows[0]);
+            if at > 0 {
+                assert_eq!(cut.prev, Some(first));
+            } else {
+                assert_eq!(cut.prev, full.prev);
+            }
+        });
+    }
+}
+
+#[test]
+fn anchored_page_over_the_budget_keeps_the_anchor_row() {
+    let bytes = marked(200);
+    let index = index(&steady(), &bytes, None);
+    for anchor in [100, 104, 5] {
+        let plan = plan_timeline_around(
+            &index,
+            &Filter::default(),
+            true,
+            anchor,
+            30,
+            page(None, 60),
+            zone(),
+        );
+        fill_at_budgets(&index, &bytes, &plan, |full, cut| {
+            let full_anchor = full.anchor_row.unwrap() as usize;
+            let row = cut.anchor_row.expect("the anchor's row is kept") as usize;
+            let at = full_anchor - row;
+            assert_eq!(cut.rows[..], full.rows[at..at + cut.rows.len()]);
+            assert_eq!(cut.rows[row], full.rows[full_anchor]);
+            no_split_unit(full, cut, at);
+            // The rows before go first: the rows after the anchor are cut only once none
+            // before are left.
+            if at + cut.rows.len() < full.rows.len() {
+                assert_eq!(row, 0);
+                assert_eq!(cut.next, Some(row_start(&full.rows[at + cut.rows.len()])));
+            } else {
+                assert_eq!(cut.next, full.next);
+            }
+            if at > 0 {
+                assert_eq!(cut.prev, Some(row_start(&cut.rows[0])));
+            } else {
+                assert_eq!(cut.prev, full.prev);
+            }
+        });
+    }
+}
+
 // ---- Problems ---------------------------------------------------------------------------
 
 /// `n` lines of a few shapes, seven seconds apart from 2026-12-05 00:00 local.
@@ -1377,4 +1496,13 @@ fn resolve_time_after_the_end() {
     assert_eq!(resolve_time(&index, LocalSecs(last.0 + 1)), TimeHit::After);
     let empty = FileIndex::new(&steady());
     assert_eq!(resolve_time(&empty, last), TimeHit::After);
+}
+
+#[test]
+fn a_time_anchor_rounds_up_to_the_local_second() {
+    let t = anchor().unwrap();
+    let at = |ms: i64| zone().local_ceil(UnixMillis::new(ms));
+    assert_eq!(at(utc_ms(t)), t);
+    assert_eq!(at(utc_ms(t) - 999), t);
+    assert_eq!(at(utc_ms(t) + 1), LocalSecs(t.0 + 1));
 }

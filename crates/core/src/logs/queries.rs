@@ -36,8 +36,8 @@ pub const PROBLEM_SAMPLES: usize = 3;
 /// The longest sample in a Problems answer, in bytes.
 pub const PROBLEM_SAMPLE_BYTES: usize = 512;
 
-/// Room for what wraps the measured parts of an answer: `{"groups":[],"omitted":<u64>}` or
-/// `{"rows":[],"next":<u64>}`.
+/// Room for what wraps the measured parts of a Problems answer:
+/// `{"groups":[],"omitted":<u64>}`.
 const ANSWER_OVERHEAD: usize = 64;
 
 /// The host's UTC offset (local minus UTC, in seconds) at a local time.
@@ -67,6 +67,14 @@ impl Zone<'_> {
         let guess = LocalSecs(secs.saturating_add(self.offset(LocalSecs(secs))));
         LocalSecs(secs.saturating_add(self.offset(guess)))
     }
+
+    /// The first whole local second whose UTC instant is at or after `at`: where a time
+    /// anchor or a filter's `from` starts.
+    #[must_use]
+    pub fn local_ceil(self, at: UnixMillis) -> LocalSecs {
+        let (secs, rest) = (at.get().div_euclid(1000), at.get().rem_euclid(1000));
+        self.local(secs.saturating_add(i64::from(rest != 0)))
+    }
 }
 
 /// A filter's time range in local seconds, both ends inclusive.
@@ -79,13 +87,9 @@ pub(crate) struct Window {
 impl Window {
     /// Whole local seconds whose UTC instant is in `from..=to`: `from` rounds up, `to` down.
     pub(crate) fn new(filter: &Filter, zone: Zone) -> Self {
-        let ms = |t: UnixMillis| (t.get().div_euclid(1000), t.get().rem_euclid(1000));
         Self {
-            from: filter.from.map(|t| {
-                let (s, rest) = ms(t);
-                zone.local(s.saturating_add(i64::from(rest != 0)))
-            }),
-            to: filter.to.map(|t| zone.local(ms(t).0)),
+            from: filter.from.map(|t| zone.local_ceil(t)),
+            to: filter.to.map(|t| zone.local(t.get().div_euclid(1000))),
         }
     }
 
@@ -689,6 +693,9 @@ pub struct TimelinePlan {
     /// Around an anchor: the row of the anchor (the first row from it on); `None` when
     /// nothing is shown from the anchor on.
     pub anchor_row: Option<usize>,
+    /// How many rows, from the first, were planned backward from the cursor or anchor: over
+    /// the budget [`fill_timeline`] cuts those from the front, the others from the end.
+    pub back: usize,
     pub reads: Vec<(u64, Located)>,
 }
 
@@ -873,13 +880,20 @@ impl<'a> Walk<'a> {
         }
     }
 
-    /// Whether a visible entry or a milestone lies before entry `start`.
+    /// Whether a visible entry or a milestone lies before entry `start`. Without a time
+    /// window, a visible entry does when a group the filter passes starts before it: one
+    /// look per group, not per entry.
     fn any_before(&mut self, start: u64) -> bool {
         let span = self.clamp(0..start);
         if !self.marks(span.clone()).is_empty() {
             return true;
         }
         let index = self.index;
+        if self.window.is_all() {
+            return index
+                .first_indices()
+                .any(|(g, first)| first < span.end && self.shown(first, g));
+        }
         span.clone()
             .rev()
             .zip(index.groups_in(span).iter().rev())
@@ -1084,6 +1098,7 @@ pub fn plan_timeline(
         next,
         prev,
         anchor_row: None,
+        back: 0,
     }
 }
 
@@ -1104,6 +1119,7 @@ pub fn plan_timeline_back(
     let (rows, prev) = walk.backward(page.cursor.unwrap_or(u64::MAX), limit_of(page), false);
     TimelinePlan {
         reads: reads(index, &rows),
+        back: rows.len(),
         rows,
         next: page.cursor,
         prev,
@@ -1147,7 +1163,8 @@ pub fn plan_timeline_around(
         walk.backward(anchor, room, true)
     };
     let (ahead, next) = walk.forward(anchor, limit - rows.len());
-    let anchor_row = (!ahead.is_empty()).then_some(rows.len());
+    let back = rows.len();
+    let anchor_row = (!ahead.is_empty()).then_some(back);
     if rows.is_empty() {
         prev = walk.prev(&ahead, anchor);
     }
@@ -1158,6 +1175,7 @@ pub fn plan_timeline_around(
         next,
         prev,
         anchor_row,
+        back,
     }
 }
 
@@ -1250,9 +1268,21 @@ fn stats_of(groups: &[GroupStats], id: GroupId) -> Option<&GroupStats> {
         .or_else(|| groups.iter().find(|g| g.id == id))
 }
 
-/// Fills a planned page with the entries read for it (outside the lock). Stops before a row
-/// that would take the encoded page past `budget` bytes, or whose entry is missing, and
-/// sets `next` to that row's start; a milestone of that same entry goes with it.
+/// Room for what wraps a timeline page's rows:
+/// `{"rows":[],"next":<u64>,"prev":<u64>,"bounds":[<u64>,<u64>],"anchor_row":<u32>}`.
+const PAGE_OVERHEAD: usize = 192;
+
+/// Fills a planned page with the entries read for it (outside the lock), within `budget`
+/// bytes encoded. A row whose entry is missing is never shown, nor the rows past it on its
+/// side, and a milestone never goes without the row of its entry.
+///
+/// - The rows from the cursor or anchor on (`plan.rows[plan.back..]`) are kept first, from
+///   the first: over the budget, the page stops before the row that doesn't fit, and `next`
+///   is that row's start.
+/// - The rows planned backward (`plan.rows[..plan.back]`) get the room left, from the last:
+///   the ones nearest the cursor or anchor stay, and `prev` is the first kept row's start.
+///   They get none once a row after the anchor was cut.
+/// - `anchor_row` is the anchor's row in the kept rows; `None` when that row was cut.
 #[must_use]
 pub fn fill_timeline(
     plan: TimelinePlan,
@@ -1262,64 +1292,101 @@ pub fn fill_timeline(
     budget: usize,
 ) -> TimelinePage {
     let at = |i: u64| entries.get(&i).and_then(|e| e.at).map(|t| zone.utc(t));
-    let mut rows: Vec<(u64, TimelineRow)> = Vec::new();
-    let mut used = ANSWER_OVERHEAD;
-    let mut next = plan.next;
-    for row in plan.rows {
-        let start = row.start();
-        let filled = match row {
-            PlannedRow::Entry(i, g) => {
-                entries
-                    .get(&i)
-                    .zip(stats_of(groups, g))
-                    .map(|(e, g)| TimelineRow::Entry {
-                        entry: to_wire_entry(i, e, g, zone),
-                    })
-            }
-            PlannedRow::Folded {
-                group,
-                count,
-                first_index,
-                last_index,
-            } => Some(TimelineRow::Folded {
-                group,
-                count,
-                first_index,
-                last_index,
-                first: at(first_index),
-                last: at(last_index),
-                template: stats_of(groups, group).map(|g| g.template.clone()),
-                severity: stats_of(groups, group).map(|g| g.severity),
-            }),
-            PlannedRow::Milestone(milestone, index) => Some(TimelineRow::Milestone {
-                milestone,
-                index,
-                at: at(index),
-            }),
-        };
-        // A comma between rows.
-        let size = filled
-            .as_ref()
-            .map_or(usize::MAX, |r| encoded_len(r).saturating_add(1));
-        let Some(filled) = filled.filter(|_| used.saturating_add(size) <= budget) else {
-            next = Some(start);
-            while rows
-                .last()
-                .is_some_and(|(s, r)| *s == start && matches!(r, TimelineRow::Milestone { .. }))
-            {
-                rows.pop();
-            }
-            break;
-        };
-        used += size;
-        rows.push((start, filled));
+    let back = plan.back.min(plan.rows.len());
+    let mut rows: Vec<(u64, Option<TimelineRow>)> = plan
+        .rows
+        .into_iter()
+        .map(|row| {
+            let start = row.start();
+            let filled = match row {
+                PlannedRow::Entry(i, g) => {
+                    entries
+                        .get(&i)
+                        .zip(stats_of(groups, g))
+                        .map(|(e, g)| TimelineRow::Entry {
+                            entry: to_wire_entry(i, e, g, zone),
+                        })
+                }
+                PlannedRow::Folded {
+                    group,
+                    count,
+                    first_index,
+                    last_index,
+                } => Some(TimelineRow::Folded {
+                    group,
+                    count,
+                    first_index,
+                    last_index,
+                    first: at(first_index),
+                    last: at(last_index),
+                    template: stats_of(groups, group).map(|g| g.template.clone()),
+                    severity: stats_of(groups, group).map(|g| g.severity),
+                }),
+                PlannedRow::Milestone(milestone, index) => Some(TimelineRow::Milestone {
+                    milestone,
+                    index,
+                    at: at(index),
+                }),
+            };
+            (start, filled)
+        })
+        .collect();
+    // A comma between rows; a missing row never fits.
+    let size = |r: &Option<TimelineRow>| {
+        r.as_ref()
+            .map_or(usize::MAX, |r| encoded_len(r).saturating_add(1))
+    };
+    let sizes: Vec<usize> = rows.iter().map(|(_, r)| size(r)).collect();
+    let same_unit = |a: usize, b: usize| rows[a].0 == rows[b].0;
+    let mut used = PAGE_OVERHEAD;
+    // Forward: rows[back..end] kept.
+    let mut end = back;
+    while end < rows.len() && used.saturating_add(sizes[end]) <= budget {
+        used += sizes[end];
+        end += 1;
     }
+    let mut next = plan.next;
+    let forward_cut = end < rows.len();
+    if forward_cut {
+        next = Some(rows[end].0);
+        // The milestones of the row cut go with it.
+        while end > back && same_unit(end - 1, end) {
+            end -= 1;
+        }
+    }
+    // Backward: rows[start..back] kept, only while nothing after the anchor was cut.
+    let mut start = back;
+    if !forward_cut {
+        while start > 0 && used.saturating_add(sizes[start - 1]) <= budget {
+            used += sizes[start - 1];
+            start -= 1;
+        }
+        // The row of milestones cut goes with them.
+        while start > 0 && start < back && same_unit(start - 1, start) {
+            start += 1;
+        }
+    }
+    let first = if start < end {
+        Some(rows[start].0)
+    } else {
+        None
+    };
+    let prev = if start > 0 {
+        first.or(plan.prev)
+    } else {
+        plan.prev
+    };
+    let anchor_row = plan
+        .anchor_row
+        .filter(|_| end > back)
+        .and_then(|_| u32::try_from(back - start).ok());
+    rows.truncate(end);
     TimelinePage {
-        rows: rows.into_iter().map(|(_, r)| r).collect(),
+        rows: rows.drain(start..).filter_map(|(_, r)| r).collect(),
         next,
-        prev: None,
+        prev,
         bounds: None,
-        anchor_row: None,
+        anchor_row,
     }
 }
 

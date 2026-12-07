@@ -383,6 +383,16 @@ impl FileIndex {
             .collect()
     }
 
+    /// Every group with an entry, with the index of its first entry, by id. Takes no copy of
+    /// the stats.
+    pub fn first_indices(&self) -> impl Iterator<Item = (GroupId, u64)> + '_ {
+        self.stats
+            .iter()
+            .zip(0u32..)
+            .filter(|(s, _)| s.count > 0)
+            .map(|(s, i)| (GroupId::new(i), s.first_index))
+    }
+
     /// The severity of group `id`; `None` for an id the index doesn't have.
     #[must_use]
     pub fn severity(&self, id: GroupId) -> Option<Severity> {
