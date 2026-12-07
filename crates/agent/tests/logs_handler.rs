@@ -986,7 +986,7 @@ fn fuzz_request(
         },
     };
     let log = log.clone();
-    match n % 6 {
+    match n % 10 {
         0 => Request::Problems { log, filter },
         1 => Request::Timeline {
             log,
@@ -996,6 +996,37 @@ fn fuzz_request(
             anchor: None,
             before: 0,
         },
+        6 => Request::Timeline {
+            log,
+            filter,
+            page: page(Some(cursor + 500), 500),
+            direction: Direction::Backward,
+            anchor: None,
+            before: 0,
+        },
+        7 => Request::Timeline {
+            log,
+            filter,
+            page: page(None, 500),
+            direction: Direction::Forward,
+            anchor: Some(if rng.next(2) == 0 {
+                Anchor::Index { index: cursor }
+            } else {
+                Anchor::Time {
+                    at: UnixMillis::new(
+                        1_764_806_400_000 + i64::try_from(rng.next(86_400_000)).unwrap(),
+                    ),
+                }
+            }),
+            before: u32::try_from(rng.next(500)).unwrap(),
+        },
+        8 => Request::Entries {
+            log,
+            from: cursor,
+            to: cursor + rng.next(5000),
+            page: page(None, 500),
+        },
+        9 => Request::Milestones { log },
         2 => Request::Expand {
             log,
             first_index: cursor,
@@ -1058,7 +1089,7 @@ async fn every_response_fits_frame() {
     let mut answered = std::collections::BTreeMap::<&str, usize>::new();
     let mut raw_next = Some(0);
     let mut raw_shrunk = false;
-    for n in 0..60 {
+    for n in 0..100 {
         let request = fuzz_request(n, &mut rng, &log, len, stretch, raw_next.unwrap_or(0));
         let r = s.ask(request).await;
         assert_fits(&r);
@@ -1075,12 +1106,21 @@ async fn every_response_fits_frame() {
                 "raw"
             }
             Response::Logs { .. } => "logs",
+            Response::Milestones { .. } => "milestones",
             Response::LogError { .. } | Response::Internal { .. } => panic!("{r:?}"),
             _ => "empty",
         };
         *answered.entry(kind).or_default() += 1;
     }
-    for kind in ["problems", "timeline", "expanded", "search", "raw", "logs"] {
+    for kind in [
+        "problems",
+        "timeline",
+        "expanded",
+        "search",
+        "raw",
+        "logs",
+        "milestones",
+    ] {
         assert!(
             answered.contains_key(kind),
             "no {kind} answer: {answered:?}"
@@ -1664,9 +1704,10 @@ async fn milestones_list_start_listening_and_mission() {
         r = s.ask(Request::Milestones { log: log.clone() }).await;
     }
     assert_fits(&r);
-    let Response::Milestones { marks } = r else {
+    let Response::Milestones { marks, omitted } = r else {
         panic!("{r:?}");
     };
+    assert_eq!(omitted, 0);
     assert_eq!(marks[0].milestone, Milestone::ServerStart);
     assert_eq!(marks[0].index, 0);
     for want in [Milestone::Listening, Milestone::MissionLoaded] {
@@ -1799,4 +1840,91 @@ async fn failed_build_answers_unreadable() {
         })
         .await;
     assert!(matches!(r, Response::Problems { .. }), "{r:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn many_milestones_fit_the_frame() {
+    let texts: Vec<String> = (0..16_000)
+        .map(|i| {
+            if i % 2 == 0 {
+                "Connected to Steam servers".to_owned()
+            } else {
+                format!("Starting mission: m{i}")
+            }
+        })
+        .collect();
+    let s = setup_with(|h| {
+        h.append(&path(HC2_DIR, HC2_CURRENT), &lines(&texts))
+            .unwrap();
+    })
+    .await;
+    settle(&s.registry).await;
+    let r = s
+        .ask(Request::Milestones {
+            log: hc2(HC2_CURRENT),
+        })
+        .await;
+    assert_fits(&r);
+    let Response::Milestones { marks, omitted } = r else {
+        panic!("{r:?}");
+    };
+    assert!(omitted > 0, "{} marks, none omitted", marks.len());
+    // From the start, ascending, every kept one with its time.
+    assert!(marks.windows(2).all(|w| w[0].index < w[1].index));
+    assert!(marks.iter().all(|m| m.at.is_some()));
+    // Every appended line but the last (still open) is a mark.
+    assert!(marks.len() as u64 + omitted >= texts.len() as u64 - 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_anchor_with_nothing_shown_after_gives_the_last_page() {
+    let mut texts: Vec<String> = (0..40).map(|i| format!("Player p{i} connected")).collect();
+    texts.extend((0..20).map(|i| format!("Ragdoll {i} fell over")));
+    let s = setup_with(|h| {
+        h.append(&path(HC2_DIR, HC2_CURRENT), &lines(&texts))
+            .unwrap();
+    })
+    .await;
+    settle(&s.registry).await;
+    let log = hc2(HC2_CURRENT);
+    let len = len_of(&s, &log).await;
+    let Response::Problems { groups, .. } = s
+        .ask(Request::Problems {
+            log: log.clone(),
+            filter: Filter::default(),
+        })
+        .await
+    else {
+        panic!("no problems");
+    };
+    let players = groups
+        .iter()
+        .find(|g| g.template.starts_with("Player"))
+        .unwrap()
+        .id;
+    // The ragdolls at the end are hidden.
+    let filter = Filter {
+        groups: vec![players],
+        ..Filter::default()
+    };
+    let ask = |anchor: Option<Anchor>, p: Page| {
+        s.ask(Request::Timeline {
+            log: log.clone(),
+            filter: filter.clone(),
+            page: p,
+            direction: Direction::Backward,
+            anchor,
+            before: 0,
+        })
+    };
+    let Response::Timeline { page: last } = ask(None, page(None, 5)).await else {
+        panic!("no timeline");
+    };
+    assert_ne!(last.rows, []);
+    let anchor = Some(Anchor::Index { index: len - 10 });
+    let Response::Timeline { page: p } = ask(anchor, page(None, 5)).await else {
+        panic!("no timeline");
+    };
+    assert_eq!(p.rows, last.rows);
+    assert_eq!((p.anchor_row, p.next), (None, None));
 }

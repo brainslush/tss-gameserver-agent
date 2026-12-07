@@ -42,8 +42,8 @@ use agent_core::time::LocalSecs;
 use agent_core::topology::Topology;
 use agent_host::HostBackend;
 use agent_protocol::{
-    Anchor, Direction, Filter, GroupId, LogError, LogRef, MAX_FRAME_BYTES, MilestoneMark, Page,
-    Request, Response, SearchPage, SearchQuery, ServiceId,
+    Anchor, Direction, Filter, GroupId, LogError, LogRef, MAX_FRAME_BYTES, Milestone,
+    MilestoneMark, Page, Request, Response, SearchPage, SearchQuery, ServiceId, UnixMillis,
 };
 
 use crate::logs::{LogKey, Opened, Registry, group_stub};
@@ -230,22 +230,28 @@ where
             };
             // `zone` may ask the host's UTC offset under the lock (cached per hour; no file I/O).
             let (plan, stubs, bounds) = opened.with_index(|index| {
+                let last_page = || {
+                    let page = Page {
+                        cursor: None,
+                        ..page
+                    };
+                    plan_timeline_back(index, &filter, server, page, zone)
+                };
                 let plan = match (anchor, target) {
                     (Some(Found::At(anchor)), _) if anchor < index.len() => {
-                        plan_timeline_around(index, &filter, server, anchor, before, page, zone)
+                        let around = plan_timeline_around(
+                            index, &filter, server, anchor, before, page, zone,
+                        );
+                        // Nothing shows from the anchor on: as past the end.
+                        if around.anchor_row.is_some() {
+                            around
+                        } else {
+                            last_page()
+                        }
                     }
                     // Past the last entry (a time, or an index the file doesn't hold yet):
                     // the file's last page.
-                    (Some(Found::At(_) | Found::After), _) => plan_timeline_back(
-                        index,
-                        &filter,
-                        server,
-                        Page {
-                            cursor: None,
-                            ..page
-                        },
-                        zone,
-                    ),
+                    (Some(Found::At(_) | Found::After), _) => last_page(),
                     (None, Target::Page(Direction::Backward)) => {
                         plan_timeline_back(index, &filter, server, page, zone)
                     }
@@ -349,16 +355,16 @@ where
             let zone = opened.zone();
             let server = opened.is_server();
             let crlf = opened.crlf();
-            let (marks, reads) = opened.with_index(|index| {
-                let marks = milestone_marks(index, server);
-                // Ascending by entry, as the marks are.
+            let (marks, omitted, reads) = opened.with_index(|index| {
+                let (marks, omitted) = fit_marks(milestone_marks(index, server));
+                // Ascending by entry, as the marks are: only the kept ones are read.
                 let mut wanted: Vec<u64> = marks.iter().map(|&(_, i)| i).collect();
                 wanted.dedup();
                 let reads: Vec<(u64, Located)> = wanted
                     .into_iter()
                     .filter_map(|i| Some((i, index.locate(i)?)))
                     .collect();
-                (marks, reads)
+                (marks, omitted, reads)
             });
             // Their times, one parse per place.
             let read = read_places(&opened, &reads, crlf)?;
@@ -370,7 +376,7 @@ where
                     at: read.get(&index).and_then(|e| e.at).map(|t| zone.utc(t)),
                 })
                 .collect();
-            Ok(Response::Milestones { marks })
+            Ok(Response::Milestones { marks, omitted })
         })
         .await
     }
@@ -468,6 +474,31 @@ where
         })
         .await
     }
+}
+
+/// The marks, from the first, that fit [`FRAME_BUDGET`] with any time, and how many were
+/// left out after them.
+fn fit_marks(mut marks: Vec<(Milestone, u64)>) -> (Vec<(Milestone, u64)>, u64) {
+    // `[` and `]`, then a comma before every mark but the first.
+    let mut used: usize = 2;
+    let mut kept = 0;
+    for &(milestone, index) in &marks {
+        // The longest time the mark can carry.
+        let size = encoded_len(&MilestoneMark {
+            milestone,
+            index,
+            at: Some(UnixMillis::new(i64::MIN)),
+        })
+        .saturating_add(1);
+        if used.saturating_add(size) > FRAME_BUDGET {
+            break;
+        }
+        used += size;
+        kept += 1;
+    }
+    let omitted = (marks.len() - kept) as u64;
+    marks.truncate(kept);
+    (marks, omitted)
 }
 
 /// What a timeline page runs from.

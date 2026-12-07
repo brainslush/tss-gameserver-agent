@@ -178,10 +178,13 @@ pub enum Response {
     Timeline {
         page: TimelinePage,
     },
-    /// The answer to [`Request::Milestones`]: every milestone of the file, ascending by
-    /// entry, `ServerStart` first for a server's log.
+    /// The answer to [`Request::Milestones`]: the milestones of the file, ascending by
+    /// entry, `ServerStart` first for a server's log, as many from the start as fit a frame.
     Milestones {
         marks: Vec<MilestoneMark>,
+        /// Marks dropped from the end to fit the size budget.
+        #[serde(default)]
+        omitted: u64,
     },
     Expanded {
         entries: Vec<Entry>,
@@ -199,8 +202,7 @@ pub enum Response {
     },
     Tailing {
         subscription: SubscriptionId,
-        /// Index of the first entry the subscription will push: entries before it are read
-        /// with [`Request::Entries`]. `None` while the file is still being indexed.
+        /// Index of the first entry the subscription will push; `None` when the file has no index yet (never opened, or still indexing), and the page relies on its own gap detection.
         #[serde(default)]
         from: Option<u64>,
     },

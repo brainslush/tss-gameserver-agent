@@ -218,17 +218,20 @@ fn response() -> impl Strategy<Value = Response> {
         Just(Response::LogError {
             error: LogError::Unreadable
         }),
-        prop::collection::vec(
-            (milestone(), any::<u64>(), prop::option::of(time())).prop_map(
-                |(milestone, index, at)| MilestoneMark {
-                    milestone,
-                    index,
-                    at
-                }
+        (
+            prop::collection::vec(
+                (milestone(), any::<u64>(), prop::option::of(time())).prop_map(
+                    |(milestone, index, at)| MilestoneMark {
+                        milestone,
+                        index,
+                        at
+                    }
+                ),
+                0..4
             ),
-            0..4
+            any::<u64>(),
         )
-        .prop_map(|marks| Response::Milestones { marks }),
+            .prop_map(|(marks, omitted)| Response::Milestones { marks, omitted }),
         (
             prop::collection::vec(
                 (text(), severity(), any::<u64>()).prop_map(|(t, severity, n)| {
@@ -503,6 +506,14 @@ fn timeline_page_from_1_3_parses_without_navigation() {
 fn tailing_from_1_3_parses_without_from() {
     match serde_json::from_str::<Response>(r#"{"kind":"tailing","subscription":3}"#).unwrap() {
         Response::Tailing { from, .. } => assert_eq!(from, None),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn milestones_without_omitted_parse() {
+    match serde_json::from_str::<Response>(r#"{"kind":"milestones","marks":[]}"#).unwrap() {
+        Response::Milestones { marks, omitted } => assert_eq!((marks.len(), omitted), (0, 0)),
         other => panic!("{other:?}"),
     }
 }
