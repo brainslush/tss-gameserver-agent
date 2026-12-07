@@ -894,6 +894,15 @@ impl<'a> Walk<'a> {
                 .first_indices()
                 .any(|(g, first)| first < span.end && self.shown(first, g));
         }
+        // Dense with a window: times don't go back, so no entry before the first at or after
+        // the window's start is in it.
+        let lo = match (self.times, self.window.from) {
+            (Some(times), Some(from)) => {
+                (times.partition_point(|t| t.is_none_or(|t| t < from)) as u64).min(span.end)
+            }
+            _ => span.start,
+        };
+        let span = span.start.max(lo)..span.end;
         span.clone()
             .rev()
             .zip(index.groups_in(span).iter().rev())
@@ -1483,7 +1492,8 @@ mod tests {
         Entry(u64),
     }
 
-    /// An index of one entry per kind: four shapes, then two milestones.
+    /// An index of one entry per kind: four shapes, then two milestones. Entry `i` is at local
+    /// second `1 + i / 2` (two entries a second, rising).
     fn index_of(kinds: &[u8], sparse: bool) -> FileIndex {
         let mut bytes = Vec::new();
         for (i, k) in kinds.iter().enumerate() {
@@ -1495,10 +1505,13 @@ mod tests {
                 4 => "Connected to Steam servers".to_owned(),
                 _ => "Memory should be free now.".to_owned(),
             };
-            bytes.extend_from_slice(format!(" 0:00:01 {text}\r\n").as_bytes());
+            let t = 1 + i / 2;
+            bytes.extend_from_slice(
+                format!("{:2}:{:02}:{:02} {text}\r\n", t / 3600, t / 60 % 60, t % 60).as_bytes(),
+            );
         }
         let config = PatternsConfig::default().with_startup_end(vec![Regex::new("").unwrap()]);
-        let mut p = EntryParser::new(None);
+        let mut p = EntryParser::new(Some(LocalSecs(0)));
         let mut index = FileIndex::new(&config);
         let fed = p.feed(&bytes);
         index.push(&fed, &p);
@@ -1509,6 +1522,15 @@ mod tests {
             index.make_sparse();
         }
         index
+    }
+
+    #[test]
+    fn index_of_entries_rise_two_a_second() {
+        let index = index_of(&[0, 1, 2, 3, 0], false);
+        let times: Vec<Option<LocalSecs>> = index.times().unwrap().to_vec();
+        assert_eq!(times[0], Some(LocalSecs(1)));
+        assert_eq!(times[3], Some(LocalSecs(2)));
+        assert_eq!(times[4], Some(LocalSecs(3)));
     }
 
     /// 1200 entries: a storm of one group, then other groups and two milestones.
@@ -1596,24 +1618,62 @@ mod tests {
         assert_eq!(milestone_marks(&empty, true).len(), 0);
     }
 
-    fn visible(index: &FileIndex, filter: &Filter, i: u64) -> bool {
-        let g = index.group_of(i).unwrap();
-        passes(filter, g, index.severity(g).unwrap())
+    /// What a timeline of `index` under `filter` shows, entry by entry: entries and
+    /// milestones in the time window (dense: by each entry's time; sparse: the window's whole
+    /// checkpoint blocks), entries also by group.
+    struct Oracle<'a> {
+        index: &'a FileIndex,
+        filter: &'a Filter,
+        window: Window,
+        range: Range<u64>,
+    }
+
+    impl<'a> Oracle<'a> {
+        fn new(index: &'a FileIndex, filter: &'a Filter) -> Self {
+            let window = Window::new(filter, Zone(&utc));
+            let range = if index.is_sparse() {
+                window.blocks(index)
+            } else {
+                0..index.len()
+            };
+            Self {
+                index,
+                filter,
+                window,
+                range,
+            }
+        }
+
+        fn in_window(&self, i: u64) -> bool {
+            self.range.contains(&i)
+                && self
+                    .index
+                    .times()
+                    .is_none_or(|t| self.window.contains(t[usize::try_from(i).unwrap()]))
+        }
+
+        fn visible(&self, i: u64) -> bool {
+            let g = self.index.group_of(i).unwrap();
+            passes(self.filter, g, self.index.severity(g).unwrap()) && self.in_window(i)
+        }
     }
 
     /// Every milestone and visible entry, in order, worked out entry by entry.
-    fn expected(index: &FileIndex, filter: &Filter, server: bool) -> Vec<Item> {
+    fn expected(o: &Oracle, server: bool) -> Vec<Item> {
+        let index = o.index;
         let mut want = Vec::new();
         for i in 0..index.len() {
-            if server && i == 0 {
-                want.push(Item::Mark(Milestone::ServerStart, 0));
-            }
-            for &(j, m) in index.milestones() {
-                if j == i {
-                    want.push(Item::Mark(m, i));
+            if o.in_window(i) {
+                if server && i == 0 {
+                    want.push(Item::Mark(Milestone::ServerStart, 0));
+                }
+                for &(j, m) in index.milestones() {
+                    if j == i {
+                        want.push(Item::Mark(m, i));
+                    }
                 }
             }
-            if visible(index, filter, i) {
+            if o.visible(i) {
                 want.push(Item::Entry(i));
             }
         }
@@ -1622,7 +1682,8 @@ mod tests {
 
     /// What rows show: a folded row stands for the visible entries of its span, all of its
     /// group, `count` (≥ 2) of them.
-    fn items(index: &FileIndex, filter: &Filter, rows: &[PlannedRow]) -> Vec<Item> {
+    fn items(o: &Oracle, rows: &[PlannedRow]) -> Vec<Item> {
+        let index = o.index;
         let mut out = Vec::new();
         for row in rows {
             match *row {
@@ -1638,7 +1699,7 @@ mod tests {
                     last_index,
                 } => {
                     let shown: Vec<u64> = (first_index..=last_index)
-                        .filter(|&j| visible(index, filter, j))
+                        .filter(|&j| o.visible(j))
                         .collect();
                     assert!(count >= 2, "{row:?}");
                     assert_eq!(shown.len() as u64, count, "{row:?}");
@@ -1661,8 +1722,9 @@ mod tests {
         0
     }
 
-    /// A filter of severities and groups, each a bit set (empty: all).
-    fn filter_of(severities: u8, groups: u8) -> Filter {
+    /// A filter of severities and groups, each a bit set (empty: all), and a time window of
+    /// UTC milliseconds (the zone is UTC).
+    fn filter_of(severities: u8, groups: u8, window: (Option<i64>, Option<i64>)) -> Filter {
         let all = [
             Severity::Error,
             Severity::Warning,
@@ -1678,8 +1740,15 @@ mod tests {
                 .filter(|b| groups & (1 << b) != 0)
                 .map(GroupId::new)
                 .collect(),
-            ..Filter::default()
+            from: window.0.map(UnixMillis::new),
+            to: window.1.map(UnixMillis::new),
         }
+    }
+
+    /// No window most of the time; else open or closed ends around the entries' times.
+    fn window() -> impl Strategy<Value = (Option<i64>, Option<i64>)> {
+        let end = || proptest::option::of(0i64..160_000);
+        prop_oneof![1 => Just((None, None)), 2 => (end(), end())]
     }
 
     /// The sizes of the units `rows` are made of, in order: the milestones at an entry and
@@ -1718,11 +1787,13 @@ mod tests {
             limit in 1u32..=7,
             server in any::<bool>(),
             sparse in any::<bool>(),
+            window in window(),
         ) {
             let index = index_of(&kinds, sparse);
-            let filter = filter_of(severities, groups);
+            let filter = filter_of(severities, groups, window);
             let zone = Zone(&utc);
-            let want = expected(&index, &filter, server);
+            let oracle = Oracle::new(&index, &filter);
+            let want = expected(&oracle, server);
             // Only the unit a page can't do without (forward its first, backward its last)
             // may pass the limit.
             let limit_rows = limit as usize;
@@ -1742,7 +1813,7 @@ mod tests {
                     None => break,
                 }
             }
-            prop_assert_eq!(&items(&index, &filter, &forward), &want);
+            prop_assert_eq!(&items(&oracle, &forward), &want);
 
             let mut pages = Vec::new();
             let mut cursor = None;
@@ -1759,7 +1830,7 @@ mod tests {
                 }
             }
             let backward: Vec<PlannedRow> = pages.into_iter().rev().flatten().collect();
-            prop_assert_eq!(&items(&index, &filter, &backward), &want);
+            prop_assert_eq!(&items(&oracle, &backward), &want);
             prop_assert_eq!(backward, forward);
         }
 
@@ -1773,11 +1844,14 @@ mod tests {
             before in 0u32..6,
             limit in 1u32..=7,
             server in any::<bool>(),
+            sparse in any::<bool>(),
+            window in window(),
         ) {
-            let index = index_of(&kinds, false);
-            let filter = filter_of(severities, groups);
+            let index = index_of(&kinds, sparse);
+            let filter = filter_of(severities, groups, window);
             let zone = Zone(&utc);
-            let want = expected(&index, &filter, server);
+            let oracle = Oracle::new(&index, &filter);
+            let want = expected(&oracle, server);
             let p = plan_timeline_around(
                 &index, &filter, server, anchor, before, page(None, limit), zone,
             );
@@ -1786,7 +1860,7 @@ mod tests {
             let head = unit_sizes(&p.rows[split..]).first().copied().unwrap_or(0);
             prop_assert!(p.rows.len() <= (limit as usize).max(head), "{:?}", p.rows);
             // A stretch of the timeline, in order.
-            let got = items(&index, &filter, &p.rows);
+            let got = items(&oracle, &p.rows);
             let at = got
                 .first()
                 .map_or(0, |g| want.iter().position(|w| w == g).unwrap());
