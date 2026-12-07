@@ -19,8 +19,8 @@
 //!   its time limit: asking again tries again.
 //! - **Timeline pages** run forward from the cursor, backward to it, or around an anchor: an
 //!   entry index, or a time, which is the first entry at or after it (on a sparse index, found
-//!   by reading the checkpoint block that holds it). A time past the last entry answers the
-//!   file's last page, with no anchor row.
+//!   by reading the checkpoint block that holds it). An anchor past the last entry answers
+//!   the file's last page, with no anchor row.
 //! - **Frames.** Every answer is kept within [`FRAME_BUDGET`] by the query functions (raw text
 //!   by its encoded size here); an answer that still wouldn't fit a frame is replaced by
 //!   [`Response::Internal`] and logged, never sent.
@@ -231,11 +231,12 @@ where
             // `zone` may ask the host's UTC offset under the lock (cached per hour; no file I/O).
             let (plan, stubs, bounds) = opened.with_index(|index| {
                 let plan = match (anchor, target) {
-                    (Some(Found::At(anchor)), _) => {
+                    (Some(Found::At(anchor)), _) if anchor < index.len() => {
                         plan_timeline_around(index, &filter, server, anchor, before, page, zone)
                     }
-                    // Past the last entry: the file's last page.
-                    (Some(Found::After), _) => plan_timeline_back(
+                    // Past the last entry (a time, or an index the file doesn't hold yet):
+                    // the file's last page.
+                    (Some(Found::At(_) | Found::After), _) => plan_timeline_back(
                         index,
                         &filter,
                         server,
@@ -319,14 +320,21 @@ where
             let zone = opened.zone();
             let crlf = opened.crlf();
             let (reads, next, stubs) = opened.with_index(|index| {
-                let (reads, next) = plan_entries(index, from, to, page);
-                let stubs: Vec<(u64, GroupStats)> = reads
-                    .iter()
-                    .filter_map(|&(i, _)| {
-                        let g = index.group_of(i)?;
-                        Some((i, group_stub(g, index.severity(g)?, i)))
-                    })
-                    .collect();
+                let (mut reads, mut next) = plan_entries(index, from, to, page);
+                let mut stubs: Vec<(u64, GroupStats)> = Vec::with_capacity(reads.len());
+                for &(i, _) in &reads {
+                    let stub = index
+                        .group_of(i)
+                        .and_then(|g| Some(group_stub(g, index.severity(g)?, i)));
+                    // Every planned entry is indexed, so it has a group; were one without,
+                    // the page would stop before it rather than skip it.
+                    let Some(stub) = stub else {
+                        next = Some(i);
+                        break;
+                    };
+                    stubs.push((i, stub));
+                }
+                reads.truncate(stubs.len());
                 (reads, next, stubs)
             });
             let read = read_places(&opened, &reads, crlf)?;

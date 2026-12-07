@@ -1511,6 +1511,23 @@ async fn timeline_around_an_index_marks_the_anchor() {
     assert_eq!(p.prev, Some(row_start(&all[at])));
     assert_eq!(p.next, Some(row_start(&all[at + 20])));
     assert_eq!(p.bounds, Some((0, len - 1)));
+    // Past the last entry, as for a time past it: the file's last page, no anchor row, even
+    // without context asked for.
+    for (index, before) in [(len, 0), (len + 7, 5)] {
+        let p = timeline_page(
+            &s,
+            timeline_request(
+                &log,
+                page(None, 20),
+                Direction::Forward,
+                Some(Anchor::Index { index }),
+                before,
+            ),
+        )
+        .await;
+        assert_eq!(p.rows[..], all[all.len() - 20..], "{index}");
+        assert_eq!((p.anchor_row, p.next), (None, None));
+    }
 }
 
 #[tokio::test(start_paused = true)]

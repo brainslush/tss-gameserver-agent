@@ -134,7 +134,8 @@ pub enum Direction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "anchor", rename_all = "snake_case")]
 pub enum Anchor {
-    /// The entry with this index.
+    /// The entry with this index. Past the last entry, the page ends at the end of the
+    /// file and has no anchor row.
     Index { index: u64 },
     /// The first entry at or after this time. Past the last entry, the page ends at the end
     /// of the file and has no anchor row.
@@ -319,8 +320,9 @@ pub enum LogError {
         message: String,
     },
     Timeout,
-    /// The file can't be opened or its index could not be built (access denied, an I/O
-    /// error); asking again tries again.
+    /// The file can't be opened, or its index could not be built (access denied, or a
+    /// failed read while indexing); asking again tries again. A read error on a file
+    /// already opened for a request answers `Timeout`.
     Unreadable,
     /// The file's index isn't ready yet; ask again shortly.
     Indexing {

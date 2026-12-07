@@ -804,7 +804,9 @@ async fn subscribing_during_an_update_misses_nothing() {
         .unwrap();
     tokio::time::advance(Duration::from_secs(1)).await;
     s.gate.until_held().await;
-    let sub = s.registry.subscribe(&k).unwrap().0;
+    let (sub, from) = s.registry.subscribe(&k).unwrap();
+    // Nothing of this update is in the index yet: the pushes start where it ends.
+    assert_eq!(from, Some(before));
     s.gate.release();
     let mut got = Vec::new();
     while got.len() < texts.len() {
@@ -823,6 +825,57 @@ async fn subscribing_during_an_update_misses_nothing() {
     for pair in got.windows(2) {
         assert_eq!(pair[1].index, pair[0].index + 1);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn subscribing_between_a_push_and_its_send_starts_at_from() {
+    let mut s = setup().await;
+    settle(&s.registry).await;
+    let k = hc2(HC2_CURRENT);
+    let size = s.host.list_dir(&WinPath::parse(HC2_DIR).unwrap()).unwrap();
+    let size = size.iter().find(|e| e.name == HC2_CURRENT).unwrap().size;
+    let opened = s.registry.open(&k).await.unwrap();
+    let before = opened.with_index(FileIndex::len);
+    // Over one update chunk (1 MiB): the update pushes its first chunk into the index, then
+    // waits reading the second, before it sends anything to the tails.
+    s.gate.hold(HC2_CURRENT, size + 1024 * 1024);
+    let _release = ReleaseOnDrop(Arc::clone(&s.gate));
+    let texts: Vec<String> = (0..60_000)
+        .map(|i| format!("between push and send {i}"))
+        .collect();
+    s.host
+        .append(&path(HC2_DIR, HC2_CURRENT), &lines(&texts))
+        .unwrap();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    s.gate.until_held().await;
+    let (sub, from) = s.registry.subscribe(&k).unwrap();
+    let from = from.unwrap();
+    assert_eq!(from, opened.with_index(FileIndex::len));
+    assert!(
+        from > before,
+        "the first chunk is in the index: {from} <= {before}"
+    );
+    s.gate.release();
+    // The fixture's open last entry, then every appended one but the last (still open).
+    let end = before + texts.len() as u64;
+    let mut got = Vec::new();
+    while got
+        .last()
+        .is_none_or(|e: &agent_protocol::Entry| e.index + 1 < end)
+    {
+        let push = next_push(
+            &mut s.rx,
+            Duration::from_secs(5),
+            |p| matches!(p, Push::Tail { subscription, .. } if *subscription == sub),
+        )
+        .await;
+        if let Push::Tail { entries, .. } = push {
+            got.extend(entries);
+        }
+    }
+    // Exactly from `from`, no entry twice, no gap.
+    let indices: Vec<u64> = got.iter().map(|e| e.index).collect();
+    assert_eq!(indices, (from..end).collect::<Vec<_>>());
 }
 
 #[tokio::test(start_paused = true)]
