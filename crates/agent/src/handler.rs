@@ -72,6 +72,8 @@ where
                 | Request::Problems { .. }
                 | Request::Timeline { .. }
                 | Request::Expand { .. }
+                | Request::Entries { .. }
+                | Request::Milestones { .. }
                 | Request::Search { .. }
                 | Request::Raw { .. }
                 | Request::Tail { .. }

@@ -75,6 +75,24 @@ fn action() -> impl Strategy<Value = Action> {
         Just(Action::Restart)
     ]
 }
+fn direction() -> impl Strategy<Value = Direction> {
+    prop_oneof![Just(Direction::Forward), Just(Direction::Backward)]
+}
+fn anchor() -> impl Strategy<Value = Anchor> {
+    prop_oneof![
+        any::<u64>().prop_map(|index| Anchor::Index { index }),
+        time().prop_map(|at| Anchor::Time { at }),
+    ]
+}
+fn milestone() -> impl Strategy<Value = Milestone> {
+    prop_oneof![
+        Just(Milestone::ServerStart),
+        Just(Milestone::Listening),
+        Just(Milestone::InBrowser),
+        Just(Milestone::MissionLoaded),
+        Just(Milestone::CleanShutdown),
+    ]
+}
 fn request() -> impl Strategy<Value = Request> {
     prop_oneof![
         Just(Request::Snapshot),
@@ -82,11 +100,33 @@ fn request() -> impl Strategy<Value = Request> {
         instance().prop_map(|instance| Request::RestartInstance { instance }),
         service().prop_map(|service| Request::ListLogs { service }),
         (log_ref(), filter()).prop_map(|(log, filter)| Request::Problems { log, filter }),
-        (log_ref(), filter(), page()).prop_map(|(log, filter, page)| Request::Timeline {
-            log,
-            filter,
-            page
+        (
+            log_ref(),
+            filter(),
+            page(),
+            direction(),
+            prop::option::of(anchor()),
+            any::<u32>()
+        )
+            .prop_map(
+                |(log, filter, page, direction, anchor, before)| Request::Timeline {
+                    log,
+                    filter,
+                    page,
+                    direction,
+                    anchor,
+                    before
+                }
+            ),
+        (log_ref(), any::<u64>(), any::<u64>(), page()).prop_map(|(log, from, to, page)| {
+            Request::Entries {
+                log,
+                from,
+                to,
+                page,
+            }
         }),
+        log_ref().prop_map(|log| Request::Milestones { log }),
         (log_ref(), text(), any::<bool>(), filter(), page()).prop_map(
             |(log, pattern, regex, filter, page)| Request::Search {
                 log,
@@ -163,6 +203,8 @@ fn response() -> impl Strategy<Value = Response> {
                     count,
                     first: None,
                     last: None,
+                    first_index: Some(count),
+                    last_index: None,
                     buckets: vec![1, 2, 3],
                     samples: vec![],
                     values: vec![],
@@ -172,6 +214,59 @@ fn response() -> impl Strategy<Value = Response> {
         }),
         Just(Response::LogError {
             error: LogError::FileGone
+        }),
+        Just(Response::LogError {
+            error: LogError::Unreadable
+        }),
+        (
+            prop::collection::vec(
+                (milestone(), any::<u64>(), prop::option::of(time())).prop_map(
+                    |(milestone, index, at)| MilestoneMark {
+                        milestone,
+                        index,
+                        at
+                    }
+                ),
+                0..4
+            ),
+            any::<u64>(),
+        )
+            .prop_map(|(marks, omitted)| Response::Milestones { marks, omitted }),
+        (
+            prop::collection::vec(
+                (text(), severity(), any::<u64>()).prop_map(|(t, severity, n)| {
+                    TimelineRow::Folded {
+                        group: GroupId::new(1),
+                        count: n,
+                        first_index: 0,
+                        last_index: n,
+                        first: None,
+                        last: None,
+                        template: Some(t),
+                        severity: Some(severity),
+                    }
+                }),
+                0..3
+            ),
+            prop::option::of(any::<u64>()),
+            prop::option::of(any::<u64>()),
+            prop::option::of((any::<u64>(), any::<u64>())),
+            prop::option::of(any::<u32>())
+        )
+            .prop_map(
+                |(rows, next, prev, bounds, anchor_row)| Response::Timeline {
+                    page: TimelinePage {
+                        rows,
+                        next,
+                        prev,
+                        bounds,
+                        anchor_row
+                    }
+                }
+            ),
+        (any::<u64>(), prop::option::of(any::<u64>())).prop_map(|(s, from)| Response::Tailing {
+            subscription: SubscriptionId::new(s),
+            from
         }),
         Just(Response::Unsupported),
     ]
@@ -350,12 +445,99 @@ fn operation_finished_wire_shape_is_pinned() {
 }
 
 #[test]
-fn current_is_1_3() {
+fn version_is_1_4() {
     assert_eq!(
         ProtocolVersion::CURRENT,
-        ProtocolVersion { major: 1, minor: 3 }
+        ProtocolVersion { major: 1, minor: 4 }
     );
-    assert_eq!(ProtocolVersion::CURRENT.to_string(), "1.3");
+    assert_eq!(ProtocolVersion::CURRENT.to_string(), "1.4");
+    assert!(ProtocolVersion::CURRENT.compatible(ProtocolVersion { major: 1, minor: 3 }));
+}
+
+#[test]
+fn timeline_request_from_1_3_parses_forward_without_anchor() {
+    let text = r#"{"kind":"timeline","log":{"service":"a","kind":"rpt","file":"x.rpt"},"page":{"limit":50}}"#;
+    match serde_json::from_str::<Request>(text).unwrap() {
+        Request::Timeline {
+            direction,
+            anchor,
+            before,
+            ..
+        } => {
+            assert_eq!(direction, Direction::Forward);
+            assert_eq!(anchor, None);
+            assert_eq!(before, 0);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn folded_row_from_1_3_parses_without_label() {
+    let text = r#"{"row":"folded","group":1,"count":3,"first_index":0,"last_index":2}"#;
+    match serde_json::from_str::<TimelineRow>(text).unwrap() {
+        TimelineRow::Folded {
+            template, severity, ..
+        } => {
+            assert_eq!(template, None);
+            assert_eq!(severity, None);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn pattern_group_from_1_3_parses_without_positions() {
+    let text = r#"{"id":1,"template":"t","severity":"error","count":3}"#;
+    let group: PatternGroup = serde_json::from_str(text).unwrap();
+    assert_eq!((group.first_index, group.last_index), (None, None));
+}
+
+#[test]
+fn timeline_page_from_1_3_parses_without_navigation() {
+    let page: TimelinePage = serde_json::from_str(r#"{"rows":[],"next":4}"#).unwrap();
+    assert_eq!(
+        (page.prev, page.bounds, page.anchor_row),
+        (None, None, None)
+    );
+}
+
+#[test]
+fn tailing_from_1_3_parses_without_from() {
+    match serde_json::from_str::<Response>(r#"{"kind":"tailing","subscription":3}"#).unwrap() {
+        Response::Tailing { from, .. } => assert_eq!(from, None),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn milestones_without_omitted_parse() {
+    match serde_json::from_str::<Response>(r#"{"kind":"milestones","marks":[]}"#).unwrap() {
+        Response::Milestones { marks, omitted } => assert_eq!((marks.len(), omitted), (0, 0)),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn unreadable_round_trips() {
+    let json = serde_json::to_string(&LogError::Unreadable).unwrap();
+    assert_eq!(json, r#"{"reason":"unreadable"}"#);
+    assert_eq!(
+        serde_json::from_str::<LogError>(&json).unwrap(),
+        LogError::Unreadable
+    );
+}
+
+#[test]
+fn anchor_wire_shape_is_pinned() {
+    assert_eq!(
+        serde_json::to_string(&Anchor::Index { index: 5 }).unwrap(),
+        r#"{"anchor":"index","index":5}"#
+    );
+    assert_eq!(
+        serde_json::to_string(&Direction::Backward).unwrap(),
+        r#""backward""#
+    );
 }
 
 #[test]
@@ -424,6 +606,8 @@ fn pattern_group_values_round_trip() {
         count: 3,
         first: None,
         last: None,
+        first_index: None,
+        last_index: None,
         buckets: vec![],
         samples: vec![],
         values: vec![PlaceholderValues {

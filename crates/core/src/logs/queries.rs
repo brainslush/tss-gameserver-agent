@@ -36,8 +36,8 @@ pub const PROBLEM_SAMPLES: usize = 3;
 /// The longest sample in a Problems answer, in bytes.
 pub const PROBLEM_SAMPLE_BYTES: usize = 512;
 
-/// Room for what wraps the measured parts of an answer: `{"groups":[],"omitted":<u64>}` or
-/// `{"rows":[],"next":<u64>}`.
+/// Room for what wraps the measured parts of a Problems answer:
+/// `{"groups":[],"omitted":<u64>}`.
 const ANSWER_OVERHEAD: usize = 64;
 
 /// The host's UTC offset (local minus UTC, in seconds) at a local time.
@@ -67,6 +67,14 @@ impl Zone<'_> {
         let guess = LocalSecs(secs.saturating_add(self.offset(LocalSecs(secs))));
         LocalSecs(secs.saturating_add(self.offset(guess)))
     }
+
+    /// The first whole local second whose UTC instant is at or after `at`: where a time
+    /// anchor or a filter's `from` starts.
+    #[must_use]
+    pub fn local_ceil(self, at: UnixMillis) -> LocalSecs {
+        let (secs, rest) = (at.get().div_euclid(1000), at.get().rem_euclid(1000));
+        self.local(secs.saturating_add(i64::from(rest != 0)))
+    }
 }
 
 /// A filter's time range in local seconds, both ends inclusive.
@@ -79,13 +87,9 @@ pub(crate) struct Window {
 impl Window {
     /// Whole local seconds whose UTC instant is in `from..=to`: `from` rounds up, `to` down.
     pub(crate) fn new(filter: &Filter, zone: Zone) -> Self {
-        let ms = |t: UnixMillis| (t.get().div_euclid(1000), t.get().rem_euclid(1000));
         Self {
-            from: filter.from.map(|t| {
-                let (s, rest) = ms(t);
-                zone.local(s.saturating_add(i64::from(rest != 0)))
-            }),
-            to: filter.to.map(|t| zone.local(ms(t).0)),
+            from: filter.from.map(|t| zone.local_ceil(t)),
+            to: filter.to.map(|t| zone.local(t.get().div_euclid(1000))),
         }
     }
 
@@ -153,6 +157,9 @@ struct Row<'a> {
     count: u64,
     first: Option<LocalSecs>,
     last: Option<LocalSecs>,
+    /// The group's first and last entry counted.
+    first_index: u64,
+    last_index: u64,
     buckets: Vec<u32>,
     samples: Vec<String>,
 }
@@ -313,6 +320,10 @@ impl<'a> RangeScan<'a> {
                 continue;
             }
             let t = &mut self.tally[s];
+            if t.count == 0 {
+                t.first_index = *i;
+            }
+            t.last_index = *i;
             t.count += 1;
             if let Some(at) = e.at {
                 t.first = Some(t.first.map_or(at, |f| f.min(at)));
@@ -405,6 +416,8 @@ impl<'a> RangeScan<'a> {
                     count: t.count,
                     first: t.first,
                     last: t.last,
+                    first_index: t.first_index,
+                    last_index: t.last_index,
                     buckets,
                     samples: samples(g, |i| {
                         window.contains(sample_times.get(&i).copied().flatten())
@@ -442,6 +455,8 @@ fn whole<'a>(groups: &'a [GroupStats], filter: &Filter) -> Vec<Row<'a>> {
                 count: g.count,
                 first: g.first,
                 last: g.last,
+                first_index: g.first_index,
+                last_index: g.last_index,
                 buckets,
                 samples: samples(g, |_| true),
             }
@@ -455,6 +470,8 @@ struct Tally {
     count: u64,
     first: Option<LocalSecs>,
     last: Option<LocalSecs>,
+    first_index: u64,
+    last_index: u64,
 }
 
 /// Rows exact for `window`, from `entries()`: `(index, (group, time))` per entry, walked twice
@@ -478,11 +495,15 @@ where
         pass.get(slot(g)).copied().unwrap_or(false) && window.contains(at)
     };
     let mut tally = vec![Tally::default(); groups.len()];
-    for (_, (g, at)) in entries() {
+    for (i, (g, at)) in entries() {
         if !counted(g, at) {
             continue;
         }
         let t = &mut tally[slot(g)];
+        if t.count == 0 {
+            t.first_index = i;
+        }
+        t.last_index = i;
         t.count += 1;
         if let Some(at) = at {
             t.first = Some(t.first.map_or(at, |f| f.min(at)));
@@ -528,6 +549,8 @@ where
             count: t.count,
             first: t.first,
             last: t.last,
+            first_index: t.first_index,
+            last_index: t.last_index,
             buckets,
             samples: samples(g, |i| window.contains(time_of(i))),
         })
@@ -583,6 +606,8 @@ fn fit(mut rows: Vec<Row>, zone: Zone, budget: usize) -> (Vec<PatternGroup>, u64
                 count: r.count,
                 first: r.first.map(|t| zone.utc(t)),
                 last: r.last.map(|t| zone.utc(t)),
+                first_index: Some(r.first_index),
+                last_index: Some(r.last_index),
                 buckets: r.buckets,
                 samples: Vec::new(),
                 values: r.stats.values.clone(),
@@ -655,12 +680,22 @@ impl PlannedRow {
     }
 }
 
-/// A timeline page planned from the index: its rows, the cursor of the next page, and the
-/// entries to read for the rows' text and times (ascending, each with its place).
+/// A timeline page planned from the index: its rows, the cursors of the pages next to it, and
+/// the entries to read for the rows' text and times (ascending, each with its place).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TimelinePlan {
     pub rows: Vec<PlannedRow>,
+    /// The cursor of the page after this one, forward.
     pub next: Option<u64>,
+    /// The cursor of the page before this one, backward: the first row's start, when a
+    /// visible entry or a milestone lies before it.
+    pub prev: Option<u64>,
+    /// Around an anchor: the row of the anchor (the first row from it on); `None` when
+    /// nothing is shown from the anchor on.
+    pub anchor_row: Option<usize>,
+    /// How many rows, from the first, were planned backward from the cursor or anchor: over
+    /// the budget [`fill_timeline`] cuts those from the front, the others from the end.
+    pub back: usize,
     pub reads: Vec<(u64, Located)>,
 }
 
@@ -708,6 +743,36 @@ impl Unit {
             .unwrap_or(0)
     }
 
+    /// Takes entry `i` of group `g`, shown, with the milestones `here` at it, into the run, if
+    /// it continues it: same group, and no milestone would fall inside the run. Walking
+    /// forward, a milestone at `i` starts a new unit; walking backward, the milestones at `i`
+    /// become this unit's, which then is whole.
+    fn extend(
+        &mut self,
+        i: u64,
+        g: GroupId,
+        here: &mut Vec<(Milestone, u64)>,
+        backward: bool,
+    ) -> bool {
+        let Some(run) = self.run.as_mut().filter(|r| r.group == g) else {
+            return false;
+        };
+        if backward {
+            if !self.milestones.is_empty() {
+                return false;
+            }
+            run.first = i;
+            self.milestones = std::mem::take(here);
+        } else {
+            if !here.is_empty() {
+                return false;
+            }
+            run.last = i;
+        }
+        run.count += 1;
+        true
+    }
+
     fn emit(self, rows: &mut Vec<PlannedRow>) {
         rows.extend(
             self.milestones
@@ -716,6 +781,297 @@ impl Unit {
         );
         rows.extend(self.run.map(Run::row));
     }
+}
+
+/// What a timeline shows of the index under one filter: which entries are visible, which
+/// milestones mark them, and the units they make.
+struct Walk<'a> {
+    index: &'a FileIndex,
+    filter: &'a Filter,
+    window: Window,
+    /// The entries' times, when the window checks them (dense with a time range).
+    times: Option<&'a [Option<LocalSecs>]>,
+    /// The entries a page may hold: all, or in sparse mode the window's blocks.
+    range: Range<u64>,
+    server: bool,
+    /// Per group slot, whether the group passes the filter, once asked.
+    pass: Vec<Option<bool>>,
+}
+
+impl<'a> Walk<'a> {
+    fn new(index: &'a FileIndex, filter: &'a Filter, server: bool, zone: Zone) -> Self {
+        let window = Window::new(filter, zone);
+        // Dense: every entry's time is checked, so the walk needs no narrowing.
+        let range = if index.is_sparse() {
+            window.blocks(index)
+        } else {
+            0..index.len()
+        };
+        Self {
+            index,
+            filter,
+            window,
+            times: index.times().filter(|_| !window.is_all()),
+            range,
+            server,
+            pass: Vec::new(),
+        }
+    }
+
+    /// `span` cut to the walk's range.
+    fn clamp(&self, span: Range<u64>) -> Range<u64> {
+        span.start.max(self.range.start)..span.end.min(self.range.end)
+    }
+
+    fn in_window(&self, i: u64) -> bool {
+        self.times.is_none_or(|t| {
+            usize::try_from(i)
+                .ok()
+                .and_then(|i| t.get(i))
+                .is_some_and(|&at| self.window.contains(at))
+        })
+    }
+
+    /// Whether entry `i`, of group `g`, is visible.
+    fn shown(&mut self, i: u64, g: GroupId) -> bool {
+        let s = slot(g);
+        if s >= self.pass.len() {
+            self.pass.resize(s + 1, None);
+        }
+        let (index, filter) = (self.index, self.filter);
+        *self.pass[s]
+            .get_or_insert_with(|| index.severity(g).is_some_and(|sev| passes(filter, g, sev)))
+            && self.in_window(i)
+    }
+
+    /// The milestones at entries `span` in the window, ascending: `ServerStart` at entry 0
+    /// for a server, then the index's. They show even when the filter hides their entry.
+    fn marks(&self, span: Range<u64>) -> Vec<(u64, Milestone)> {
+        let span = self.clamp(span);
+        let mut marks = Vec::new();
+        if self.server && span.start == 0 && !span.is_empty() {
+            marks.push((0, Milestone::ServerStart));
+        }
+        let found = self.index.milestones();
+        let from = found.partition_point(|&(i, _)| i < span.start);
+        marks.extend(
+            found[from..]
+                .iter()
+                .take_while(|&&(i, _)| i < span.end)
+                .copied(),
+        );
+        marks.retain(|&(i, _)| self.in_window(i));
+        marks
+    }
+
+    /// The units of entries `span`, in walk order: ascending, or descending when `backward`.
+    /// Both directions cut the same units, so a unit seen from either side is the same rows;
+    /// only the span's own ends cut a run.
+    fn units(&mut self, span: Range<u64>, backward: bool) -> Units<'_, 'a> {
+        let span = self.clamp(span);
+        let marks = self.marks(span.clone());
+        Units {
+            left: span,
+            marks_left: 0..marks.len(),
+            marks,
+            walk: self,
+            backward,
+            pending: None,
+        }
+    }
+
+    /// Whether a visible entry or a milestone lies before entry `start`. Without a time
+    /// window, a visible entry does when a group the filter passes starts before it: one
+    /// look per group, not per entry.
+    fn any_before(&mut self, start: u64) -> bool {
+        let span = self.clamp(0..start);
+        if !self.marks(span.clone()).is_empty() {
+            return true;
+        }
+        let index = self.index;
+        if self.window.is_all() {
+            return index
+                .first_indices()
+                .any(|(g, first)| first < span.end && self.shown(first, g));
+        }
+        // Dense with a window: times don't go back, so no entry before the first at or after
+        // the window's start is in it.
+        let lo = match (self.times, self.window.from) {
+            (Some(times), Some(from)) => {
+                (times.partition_point(|t| t.is_none_or(|t| t < from)) as u64).min(span.end)
+            }
+            _ => span.start,
+        };
+        let span = span.start.max(lo)..span.end;
+        span.clone()
+            .rev()
+            .zip(index.groups_in(span).iter().rev())
+            .any(|(i, &g)| self.shown(i, g))
+    }
+
+    /// The cursor of the page before one whose first row is `rows`' (an empty page: the one
+    /// that would start at `at`): that start, when anything shows before it.
+    fn prev(&mut self, rows: &[PlannedRow], at: u64) -> Option<u64> {
+        let from = rows
+            .first()
+            .map_or(at.min(self.range.end), PlannedRow::start);
+        self.any_before(from).then_some(from)
+    }
+
+    /// The units from entry `start` on, while they fit in `limit` rows (the first always
+    /// does), and the cursor of the next page. Stops as soon as the unit that doesn't fit
+    /// begins: walking forward, its rows are known from its first entry.
+    fn forward(&mut self, start: u64, limit: usize) -> (Vec<PlannedRow>, Option<u64>) {
+        let mut rows = Vec::new();
+        let mut units = self.units(start..u64::MAX, false);
+        while let Some(unit) = units.next() {
+            unit.emit(&mut rows);
+            if let Some(after) = units.begun()
+                && rows.len() + after.rows() > limit
+            {
+                return (rows, Some(after.start()));
+            }
+        }
+        (rows, None)
+    }
+
+    /// The units that end before entry `end`, the last first, while they fit in `limit` rows
+    /// (the first always does unless `strict`), ascending, and the cursor of the page before.
+    /// Walking backward a unit only gains rows, so the walk stops as soon as the one begun
+    /// is too many.
+    fn backward(&mut self, end: u64, limit: usize, strict: bool) -> (Vec<PlannedRow>, Option<u64>) {
+        let mut taken_units = Vec::new();
+        let mut taken = 0;
+        let mut more = false;
+        let mut units = self.units(0..end, true);
+        loop {
+            let over = |u: &Unit| (taken > 0 || strict) && taken + u.rows() > limit;
+            if units.begun().is_some_and(over) {
+                more = true;
+                break;
+            }
+            let Some(unit) = units.next() else { break };
+            if over(&unit) {
+                more = true;
+                break;
+            }
+            taken += unit.rows();
+            taken_units.push(unit);
+        }
+        let mut rows = Vec::with_capacity(taken);
+        for unit in taken_units.into_iter().rev() {
+            unit.emit(&mut rows);
+        }
+        let prev = rows.first().map(PlannedRow::start).filter(|_| more);
+        (rows, prev)
+    }
+}
+
+/// The units of a span, built as [`Walk::units`] describes.
+struct Units<'w, 'a> {
+    walk: &'w mut Walk<'a>,
+    /// The entries not walked yet.
+    left: Range<u64>,
+    marks: Vec<(u64, Milestone)>,
+    /// The marks not walked yet.
+    marks_left: Range<usize>,
+    backward: bool,
+    /// The unit being built: it is whole once the walk meets the next one.
+    pending: Option<Unit>,
+}
+
+impl Units<'_, '_> {
+    /// The marks at entry `i`, the next entry of the walk, in the index's order.
+    fn marks_at(&mut self, i: u64) -> Vec<(Milestone, u64)> {
+        let left = &mut self.marks_left;
+        let at = if self.backward {
+            let end = left.end;
+            while left.end > left.start && self.marks[left.end - 1].0 == i {
+                left.end -= 1;
+            }
+            left.end..end
+        } else {
+            let start = left.start;
+            while left.start < left.end && self.marks[left.start].0 == i {
+                left.start += 1;
+            }
+            start..left.start
+        };
+        self.marks[at].iter().map(|&(i, m)| (m, i)).collect()
+    }
+
+    /// Walks one entry.
+    fn step(&mut self) -> Step {
+        let i = if self.backward {
+            self.left.next_back()
+        } else {
+            self.left.next()
+        };
+        let Some((i, g)) = i.and_then(|i| Some((i, self.walk.index.group_of(i)?))) else {
+            return Step::End;
+        };
+        let mut here = self.marks_at(i);
+        let shown = self.walk.shown(i, g);
+        if here.is_empty() && !shown {
+            return Step::Walked;
+        }
+        if shown
+            && self
+                .pending
+                .as_mut()
+                .is_some_and(|u| u.extend(i, g, &mut here, self.backward))
+        {
+            return Step::Walked;
+        }
+        let unit = Unit {
+            milestones: here,
+            run: shown.then_some(Run {
+                group: g,
+                first: i,
+                last: i,
+                count: 1,
+            }),
+        };
+        match self.pending.replace(unit) {
+            Some(done) => Step::Completed(done),
+            None => Step::Walked,
+        }
+    }
+
+    /// The unit begun and not yet whole, walking to the next one if none is: `None` when the
+    /// span holds no more. Its start is final; forward, so are its rows.
+    fn begun(&mut self) -> Option<&Unit> {
+        while self.pending.is_none() && !matches!(self.step(), Step::End) {}
+        self.pending.as_ref()
+    }
+}
+
+/// What one step of [`Units`] did.
+enum Step {
+    /// The span is walked.
+    End,
+    /// The entry was hidden, joined the unit begun, or began the first one.
+    Walked,
+    /// The entry began a unit, completing this one.
+    Completed(Unit),
+}
+
+impl Iterator for Units<'_, '_> {
+    type Item = Unit;
+
+    fn next(&mut self) -> Option<Unit> {
+        loop {
+            match self.step() {
+                Step::End => return self.pending.take(),
+                Step::Completed(done) => return Some(done),
+                Step::Walked => {}
+            }
+        }
+    }
+}
+
+fn limit_of(page: Page) -> usize {
+    usize::try_from(page.limit.get()).unwrap_or(usize::MAX)
 }
 
 /// Plans one timeline page from the index alone (run it under the lock).
@@ -731,6 +1087,8 @@ impl Unit {
 ///   of [`CHECKPOINT_EVERY`] entries by the checkpoints' times.
 /// - `next` is `None` when the last row reaches the end of what the index holds: asking
 ///   again later shows the last run grown.
+/// - `prev` is the first row's start when anything shows before it; on an empty page, the
+///   cursor (cut to the end of the index) when anything shows before that.
 #[must_use]
 pub fn plan_timeline(
     index: &FileIndex,
@@ -739,95 +1097,131 @@ pub fn plan_timeline(
     page: Page,
     zone: Zone,
 ) -> TimelinePlan {
-    let window = Window::new(filter, zone);
-    // Dense: every entry's time is checked, so the walk needs no narrowing.
-    let range = if index.is_sparse() {
-        window.blocks(index)
+    let mut walk = Walk::new(index, filter, server, zone);
+    let start = page.cursor.unwrap_or(0);
+    let (rows, next) = walk.forward(start, limit_of(page));
+    let prev = walk.prev(&rows, start);
+    TimelinePlan {
+        reads: reads(index, &rows),
+        rows,
+        next,
+        prev,
+        anchor_row: None,
+        back: 0,
+    }
+}
+
+/// Plans the timeline page that ends right before entry `page.cursor` (`None`: the end of
+/// the index), with the rules of [`plan_timeline`]: the same rows paging forward would show
+/// there, the last `page.limit` of them (more only when one milestone and its row need it).
+/// A run the cursor cuts is shown up to it. `next` is the cursor; `prev` the first row's
+/// start when anything shows before it.
+#[must_use]
+pub fn plan_timeline_back(
+    index: &FileIndex,
+    filter: &Filter,
+    server: bool,
+    page: Page,
+    zone: Zone,
+) -> TimelinePlan {
+    let mut walk = Walk::new(index, filter, server, zone);
+    let (rows, prev) = walk.backward(page.cursor.unwrap_or(u64::MAX), limit_of(page), false);
+    TimelinePlan {
+        reads: reads(index, &rows),
+        back: rows.len(),
+        rows,
+        next: page.cursor,
+        prev,
+        anchor_row: None,
+    }
+}
+
+/// Plans a timeline page around entry `anchor` (`page.cursor` is not used): up to `before`
+/// rows of [`plan_timeline_back`] ending at the anchor, then [`plan_timeline`] from the
+/// anchor filling the rest of `page.limit`. The rows before leave room for the anchor's own
+/// (its milestones and its run), so the page keeps to the limit wherever the anchor's row
+/// can.
+///
+/// The anchor's row is the run from the anchor on: inside a run, the part before the anchor
+/// is a row of its own; on a hidden entry, it is the next visible row. `anchor_row` is its
+/// place, `None` when nothing shows from the anchor on (an anchor past the end). `prev` is
+/// the first row's start (on an empty page, the anchor cut to the end of the index) when
+/// anything shows before it; `next` is the forward half's.
+#[must_use]
+pub fn plan_timeline_around(
+    index: &FileIndex,
+    filter: &Filter,
+    server: bool,
+    anchor: u64,
+    before: u32,
+    page: Page,
+    zone: Zone,
+) -> TimelinePlan {
+    let mut walk = Walk::new(index, filter, server, zone);
+    let limit = limit_of(page);
+    let head = walk
+        .units(anchor..u64::MAX, false)
+        .begun()
+        .map_or(0, Unit::rows);
+    let room = limit
+        .saturating_sub(head)
+        .min(usize::try_from(before).unwrap_or(usize::MAX));
+    let (mut rows, mut prev) = if room == 0 {
+        (Vec::new(), None)
     } else {
-        0..index.len()
+        walk.backward(anchor, room, true)
     };
-    let times = index.times().filter(|_| !window.is_all());
-    let limit = usize::try_from(page.limit.get()).unwrap_or(usize::MAX);
-    let start = page.cursor.unwrap_or(0).max(range.start);
-    let in_window = |i: u64| {
-        times.is_none_or(|t| {
-            usize::try_from(i)
-                .ok()
-                .and_then(|i| t.get(i))
-                .is_some_and(|&at| window.contains(at))
-        })
-    };
-    let mut marks: Vec<(u64, Milestone)> = Vec::new();
-    if server && start == 0 && range.start == 0 && !index.is_empty() {
-        marks.push((0, Milestone::ServerStart));
+    let (ahead, next) = walk.forward(anchor, limit - rows.len());
+    let back = rows.len();
+    let anchor_row = (!ahead.is_empty()).then_some(back);
+    if rows.is_empty() {
+        prev = walk.prev(&ahead, anchor);
     }
-    let found = index.milestones();
-    let from = found.partition_point(|&(i, _)| i < start);
-    marks.extend(
-        found[from..]
-            .iter()
-            .take_while(|&&(i, _)| i < range.end)
-            .copied(),
-    );
-    let mut marks = marks.into_iter().filter(|&(i, _)| in_window(i)).peekable();
-    let mut pass: Vec<Option<bool>> = Vec::new();
-    let mut visible = |g: GroupId| {
-        let s = slot(g);
-        if s >= pass.len() {
-            pass.resize(s + 1, None);
-        }
-        *pass[s].get_or_insert_with(|| index.severity(g).is_some_and(|sev| passes(filter, g, sev)))
-    };
-    let mut rows = Vec::new();
-    let mut current: Option<Unit> = None;
-    let mut next = None;
-    let ids = index.groups_in(start..range.end);
-    for (i, &g) in (start..).zip(ids) {
-        let mut here = Vec::new();
-        while let Some(&(_, mark)) = marks.peek().filter(|&&(m, _)| m == i) {
-            here.push((mark, i));
-            marks.next();
-        }
-        let shown = visible(g) && in_window(i);
-        let extends = here.is_empty()
-            && shown
-            && current
-                .as_ref()
-                .and_then(|u| u.run)
-                .is_some_and(|r| r.group == g);
-        if extends {
-            if let Some(run) = current.as_mut().and_then(|u| u.run.as_mut()) {
-                run.last = i;
-                run.count += 1;
-            }
-            continue;
-        }
-        if here.is_empty() && !shown {
-            continue;
-        }
-        let unit = Unit {
-            milestones: here,
-            run: shown.then_some(Run {
-                group: g,
-                first: i,
-                last: i,
-                count: 1,
-            }),
+    rows.extend(ahead);
+    TimelinePlan {
+        reads: reads(index, &rows),
+        rows,
+        next,
+        prev,
+        anchor_row,
+        back,
+    }
+}
+
+/// Where a time falls in the index: see [`resolve_time`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TimeHit {
+    /// The first entry with a time at or after it.
+    Exact(u64),
+    /// Sparse: that entry is in this checkpoint block, or is its `end` when no entry of the
+    /// block is at or after the time. Reading the block's entries finds it.
+    Block(Range<u64>),
+    /// Every entry is earlier (or the index has no times).
+    After,
+}
+
+/// The first entry with a local time at or after `at`: exact in dense mode, the checkpoint
+/// block holding it in sparse mode. Assumes times don't go back, as the parser's clock gives
+/// them; entries without a time count as earlier.
+#[must_use]
+pub fn resolve_time(index: &FileIndex, at: LocalSecs) -> TimeHit {
+    let before = |t: &Option<LocalSecs>| t.is_none_or(|t| t < at);
+    if let Some(times) = index.times() {
+        let i = times.partition_point(before);
+        return if i < times.len() {
+            TimeHit::Exact(i as u64)
+        } else {
+            TimeHit::After
         };
-        let taken = rows.len() + current.as_ref().map_or(0, Unit::rows);
-        if taken > 0 && taken + unit.rows() > limit {
-            next = Some(unit.start());
-            break;
-        }
-        if let Some(done) = current.replace(unit) {
-            done.emit(&mut rows);
-        }
     }
-    if let Some(done) = current {
-        done.emit(&mut rows);
+    if index.latest().is_none_or(|l| l < at) {
+        return TimeHit::After;
     }
-    let reads = reads(index, &rows);
-    TimelinePlan { rows, next, reads }
+    let k = index.checkpoints().partition_point(|c| before(&c.at)) as u64;
+    if k == 0 {
+        return TimeHit::Exact(0);
+    }
+    TimeHit::Block((k - 1) * CHECKPOINT_EVERY..(k * CHECKPOINT_EVERY).min(index.len()))
 }
 
 /// The entries the rows need, ascending, each with its place: a lone entry, a fold's ends
@@ -883,9 +1277,21 @@ fn stats_of(groups: &[GroupStats], id: GroupId) -> Option<&GroupStats> {
         .or_else(|| groups.iter().find(|g| g.id == id))
 }
 
-/// Fills a planned page with the entries read for it (outside the lock). Stops before a row
-/// that would take the encoded page past `budget` bytes, or whose entry is missing, and
-/// sets `next` to that row's start; a milestone of that same entry goes with it.
+/// Room for what wraps a timeline page's rows:
+/// `{"rows":[],"next":<u64>,"prev":<u64>,"bounds":[<u64>,<u64>],"anchor_row":<u32>}`.
+const PAGE_OVERHEAD: usize = 192;
+
+/// Fills a planned page with the entries read for it (outside the lock), within `budget`
+/// bytes encoded. A row whose entry is missing is never shown, nor the rows past it on its
+/// side, and a milestone never goes without the row of its entry.
+///
+/// - The rows from the cursor or anchor on (`plan.rows[plan.back..]`) are kept first, from
+///   the first: over the budget, the page stops before the row that doesn't fit, and `next`
+///   is that row's start.
+/// - The rows planned backward (`plan.rows[..plan.back]`) get the room left, from the last:
+///   the ones nearest the cursor or anchor stay, and `prev` is the first kept row's start.
+///   They get none once a row after the anchor was cut.
+/// - `anchor_row` is the anchor's row in the kept rows; `None` when that row was cut.
 #[must_use]
 pub fn fill_timeline(
     plan: TimelinePlan,
@@ -895,59 +1301,101 @@ pub fn fill_timeline(
     budget: usize,
 ) -> TimelinePage {
     let at = |i: u64| entries.get(&i).and_then(|e| e.at).map(|t| zone.utc(t));
-    let mut rows: Vec<(u64, TimelineRow)> = Vec::new();
-    let mut used = ANSWER_OVERHEAD;
-    let mut next = plan.next;
-    for row in plan.rows {
-        let start = row.start();
-        let filled = match row {
-            PlannedRow::Entry(i, g) => {
-                entries
-                    .get(&i)
-                    .zip(stats_of(groups, g))
-                    .map(|(e, g)| TimelineRow::Entry {
-                        entry: to_wire_entry(i, e, g, zone),
-                    })
-            }
-            PlannedRow::Folded {
-                group,
-                count,
-                first_index,
-                last_index,
-            } => Some(TimelineRow::Folded {
-                group,
-                count,
-                first_index,
-                last_index,
-                first: at(first_index),
-                last: at(last_index),
-            }),
-            PlannedRow::Milestone(milestone, index) => Some(TimelineRow::Milestone {
-                milestone,
-                index,
-                at: at(index),
-            }),
-        };
-        // A comma between rows.
-        let size = filled
-            .as_ref()
-            .map_or(usize::MAX, |r| encoded_len(r).saturating_add(1));
-        let Some(filled) = filled.filter(|_| used.saturating_add(size) <= budget) else {
-            next = Some(start);
-            while rows
-                .last()
-                .is_some_and(|(s, r)| *s == start && matches!(r, TimelineRow::Milestone { .. }))
-            {
-                rows.pop();
-            }
-            break;
-        };
-        used += size;
-        rows.push((start, filled));
+    let back = plan.back.min(plan.rows.len());
+    let mut rows: Vec<(u64, Option<TimelineRow>)> = plan
+        .rows
+        .into_iter()
+        .map(|row| {
+            let start = row.start();
+            let filled = match row {
+                PlannedRow::Entry(i, g) => {
+                    entries
+                        .get(&i)
+                        .zip(stats_of(groups, g))
+                        .map(|(e, g)| TimelineRow::Entry {
+                            entry: to_wire_entry(i, e, g, zone),
+                        })
+                }
+                PlannedRow::Folded {
+                    group,
+                    count,
+                    first_index,
+                    last_index,
+                } => Some(TimelineRow::Folded {
+                    group,
+                    count,
+                    first_index,
+                    last_index,
+                    first: at(first_index),
+                    last: at(last_index),
+                    template: stats_of(groups, group).map(|g| g.template.clone()),
+                    severity: stats_of(groups, group).map(|g| g.severity),
+                }),
+                PlannedRow::Milestone(milestone, index) => Some(TimelineRow::Milestone {
+                    milestone,
+                    index,
+                    at: at(index),
+                }),
+            };
+            (start, filled)
+        })
+        .collect();
+    // A comma between rows; a missing row never fits.
+    let size = |r: &Option<TimelineRow>| {
+        r.as_ref()
+            .map_or(usize::MAX, |r| encoded_len(r).saturating_add(1))
+    };
+    let sizes: Vec<usize> = rows.iter().map(|(_, r)| size(r)).collect();
+    let same_unit = |a: usize, b: usize| rows[a].0 == rows[b].0;
+    let mut used = PAGE_OVERHEAD;
+    // Forward: rows[back..end] kept.
+    let mut end = back;
+    while end < rows.len() && used.saturating_add(sizes[end]) <= budget {
+        used += sizes[end];
+        end += 1;
     }
+    let mut next = plan.next;
+    let forward_cut = end < rows.len();
+    if forward_cut {
+        next = Some(rows[end].0);
+        // The milestones of the row cut go with it.
+        while end > back && same_unit(end - 1, end) {
+            end -= 1;
+        }
+    }
+    // Backward: rows[start..back] kept, only while nothing after the anchor was cut.
+    let mut start = back;
+    if !forward_cut {
+        while start > 0 && used.saturating_add(sizes[start - 1]) <= budget {
+            used += sizes[start - 1];
+            start -= 1;
+        }
+        // The row of milestones cut goes with them.
+        while start > 0 && start < back && same_unit(start - 1, start) {
+            start += 1;
+        }
+    }
+    let first = if start < end {
+        Some(rows[start].0)
+    } else {
+        None
+    };
+    let prev = if start > 0 {
+        first.or(plan.prev)
+    } else {
+        plan.prev
+    };
+    let anchor_row = plan
+        .anchor_row
+        .filter(|_| end > back)
+        .and_then(|_| u32::try_from(back - start).ok());
+    rows.truncate(end);
     TimelinePage {
-        rows: rows.into_iter().map(|(_, r)| r).collect(),
+        rows: rows.drain(start..).filter_map(|(_, r)| r).collect(),
         next,
+        prev,
+        bounds: None,
+        anchor_row,
     }
 }
 
@@ -986,4 +1434,467 @@ pub fn plan_expand(
         }
     }
     (out, None)
+}
+
+/// Every entry of `from..=to`, of every group, paged: `page.cursor` is an entry index (the
+/// range starts at `from` when it is absent or before it), `page.limit` counts entries. Each
+/// comes with its place, and the cursor of the next page.
+///
+/// `to` is cut to the entries indexed. An empty range (`from > to`, or `from` past the end)
+/// and a cursor outside the range give an empty page with no next.
+#[must_use]
+pub fn plan_entries(
+    index: &FileIndex,
+    from: u64,
+    to: u64,
+    page: Page,
+) -> (Vec<(u64, Located)>, Option<u64>) {
+    let limit = limit_of(page);
+    let end = to.saturating_add(1).min(index.len());
+    let start = page.cursor.unwrap_or(from).max(from);
+    if start >= end {
+        return (Vec::new(), None);
+    }
+    let taken = end.min(start.saturating_add(limit as u64));
+    let out = (start..taken)
+        .filter_map(|i| Some((i, index.locate(i)?)))
+        .collect();
+    (out, (taken < end).then_some(taken))
+}
+
+/// The milestones of the file, ascending by entry: `ServerStart` at entry 0 for a
+/// non-empty server log, then the index's, as the timeline shows them. The handler reads
+/// their times.
+#[must_use]
+pub fn milestone_marks(index: &FileIndex, server: bool) -> Vec<(Milestone, u64)> {
+    let mut marks = Vec::new();
+    if server && !index.is_empty() {
+        marks.push((Milestone::ServerStart, 0));
+    }
+    marks.extend(index.milestones().iter().map(|&(i, m)| (m, i)));
+    marks
+}
+
+#[cfg(test)]
+mod tests {
+    use agent_protocol::PageLimit;
+    use proptest::prelude::*;
+    use regex::Regex;
+
+    use super::*;
+    use crate::logs::EntryParser;
+    use crate::patterns::PatternsConfig;
+
+    /// What a timeline shows, entry by entry: a milestone, or a visible entry.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Item {
+        Mark(Milestone, u64),
+        Entry(u64),
+    }
+
+    /// An index of one entry per kind: four shapes, then two milestones. Entry `i` is at local
+    /// second `1 + i / 2` (two entries a second, rising).
+    fn index_of(kinds: &[u8], sparse: bool) -> FileIndex {
+        let mut bytes = Vec::new();
+        for (i, k) in kinds.iter().enumerate() {
+            let text = match k {
+                0 => format!("player {i} connected"),
+                1 => format!("mission loaded in {i} ms"),
+                2 => format!("heartbeat {i}"),
+                3 => format!("Error: object {i} not found"),
+                4 => "Connected to Steam servers".to_owned(),
+                _ => "Memory should be free now.".to_owned(),
+            };
+            let t = 1 + i / 2;
+            bytes.extend_from_slice(
+                format!("{:2}:{:02}:{:02} {text}\r\n", t / 3600, t / 60 % 60, t % 60).as_bytes(),
+            );
+        }
+        let config = PatternsConfig::default().with_startup_end(vec![Regex::new("").unwrap()]);
+        let mut p = EntryParser::new(Some(LocalSecs(0)));
+        let mut index = FileIndex::new(&config);
+        let fed = p.feed(&bytes);
+        index.push(&fed, &p);
+        let last = p.clone();
+        index.push(&p.finish(), &last);
+        assert_eq!(index.len(), kinds.len() as u64);
+        if sparse {
+            index.make_sparse();
+        }
+        index
+    }
+
+    #[test]
+    fn index_of_entries_rise_two_a_second() {
+        let index = index_of(&[0, 1, 2, 3, 0], false);
+        let times: Vec<Option<LocalSecs>> = index.times().unwrap().to_vec();
+        assert_eq!(times[0], Some(LocalSecs(1)));
+        assert_eq!(times[3], Some(LocalSecs(2)));
+        assert_eq!(times[4], Some(LocalSecs(3)));
+    }
+
+    /// 1200 entries: a storm of one group, then other groups and two milestones.
+    fn mixed(sparse: bool) -> FileIndex {
+        let mut kinds = vec![2u8; 700];
+        kinds.extend((0..500).map(|i| [0u8, 1, 3][i % 3]));
+        kinds.extend([4, 5]);
+        index_of(&kinds, sparse)
+    }
+
+    #[test]
+    fn entries_cover_every_group_in_range() {
+        for sparse in [false, true] {
+            let index = mixed(sparse);
+            let (from, to) = (10, index.len() - 1);
+            let mut seen = Vec::new();
+            let mut cursor = None;
+            loop {
+                let (got, next) = plan_entries(&index, from, to, page(cursor, 500));
+                assert!(got.len() <= 500);
+                for (i, at) in &got {
+                    assert_eq!(index.locate(*i).unwrap(), *at);
+                }
+                seen.extend(got.iter().map(|&(i, _)| i));
+                match next {
+                    Some(n) => cursor = Some(n),
+                    None => break,
+                }
+            }
+            assert_eq!(seen, (from..=to).collect::<Vec<_>>(), "sparse: {sparse}");
+        }
+    }
+
+    #[test]
+    fn entries_stop_at_to_and_clamp() {
+        let index = mixed(false);
+        let (got, next) = plan_entries(&index, 5, 8, page(None, 500));
+        assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), [5, 6, 7, 8]);
+        assert_eq!(next, None);
+        let (got, next) = plan_entries(&index, 5, 8, page(None, 2));
+        assert_eq!(got.len(), 2);
+        assert_eq!(next, Some(7));
+        let (got, next) = plan_entries(&index, index.len() - 2, u64::MAX, page(None, 500));
+        assert_eq!(got.len(), 2);
+        assert_eq!(next, None);
+        // A cursor before `from` starts at `from`.
+        let (got, _) = plan_entries(&index, 5, 8, page(Some(1), 500));
+        assert_eq!(got[0].0, 5);
+    }
+
+    #[test]
+    fn entries_past_the_end_are_empty() {
+        let index = mixed(false);
+        let end = index.len();
+        for (from, to, cursor) in [
+            (end, end + 5, None),
+            (end + 1, u64::MAX, None),
+            (9, 3, None),
+            (0, 8, Some(9)),
+            (0, 8, Some(end + 3)),
+        ] {
+            let (got, next) = plan_entries(&index, from, to, page(cursor, 500));
+            assert!(got.is_empty(), "{from} {to} {cursor:?}");
+            assert_eq!(next, None);
+        }
+    }
+
+    #[test]
+    fn milestone_marks_start_with_server_start() {
+        let index = mixed(false);
+        let with = milestone_marks(&index, true);
+        assert_eq!(with[0], (Milestone::ServerStart, 0));
+        assert_eq!(
+            with[1..],
+            index
+                .milestones()
+                .iter()
+                .map(|&(i, m)| (m, i))
+                .collect::<Vec<_>>()
+        );
+        assert!(with.len() >= 2);
+        assert!(with.windows(2).all(|w| w[0].1 <= w[1].1));
+        assert_eq!(milestone_marks(&index, false).len(), with.len() - 1);
+        let empty = index_of(&[], false);
+        assert_eq!(milestone_marks(&empty, true).len(), 0);
+    }
+
+    /// What a timeline of `index` under `filter` shows, entry by entry: entries and
+    /// milestones in the time window (dense: by each entry's time; sparse: the window's whole
+    /// checkpoint blocks), entries also by group.
+    struct Oracle<'a> {
+        index: &'a FileIndex,
+        filter: &'a Filter,
+        window: Window,
+        range: Range<u64>,
+    }
+
+    impl<'a> Oracle<'a> {
+        fn new(index: &'a FileIndex, filter: &'a Filter) -> Self {
+            let window = Window::new(filter, Zone(&utc));
+            let range = if index.is_sparse() {
+                window.blocks(index)
+            } else {
+                0..index.len()
+            };
+            Self {
+                index,
+                filter,
+                window,
+                range,
+            }
+        }
+
+        fn in_window(&self, i: u64) -> bool {
+            self.range.contains(&i)
+                && self
+                    .index
+                    .times()
+                    .is_none_or(|t| self.window.contains(t[usize::try_from(i).unwrap()]))
+        }
+
+        fn visible(&self, i: u64) -> bool {
+            let g = self.index.group_of(i).unwrap();
+            passes(self.filter, g, self.index.severity(g).unwrap()) && self.in_window(i)
+        }
+    }
+
+    /// Every milestone and visible entry, in order, worked out entry by entry.
+    fn expected(o: &Oracle, server: bool) -> Vec<Item> {
+        let index = o.index;
+        let mut want = Vec::new();
+        for i in 0..index.len() {
+            if o.in_window(i) {
+                if server && i == 0 {
+                    want.push(Item::Mark(Milestone::ServerStart, 0));
+                }
+                for &(j, m) in index.milestones() {
+                    if j == i {
+                        want.push(Item::Mark(m, i));
+                    }
+                }
+            }
+            if o.visible(i) {
+                want.push(Item::Entry(i));
+            }
+        }
+        want
+    }
+
+    /// What rows show: a folded row stands for the visible entries of its span, all of its
+    /// group, `count` (≥ 2) of them.
+    fn items(o: &Oracle, rows: &[PlannedRow]) -> Vec<Item> {
+        let index = o.index;
+        let mut out = Vec::new();
+        for row in rows {
+            match *row {
+                PlannedRow::Milestone(m, i) => out.push(Item::Mark(m, i)),
+                PlannedRow::Entry(i, g) => {
+                    assert_eq!(index.group_of(i), Some(g));
+                    out.push(Item::Entry(i));
+                }
+                PlannedRow::Folded {
+                    group,
+                    count,
+                    first_index,
+                    last_index,
+                } => {
+                    let shown: Vec<u64> = (first_index..=last_index)
+                        .filter(|&j| o.visible(j))
+                        .collect();
+                    assert!(count >= 2, "{row:?}");
+                    assert_eq!(shown.len() as u64, count, "{row:?}");
+                    assert!(shown.iter().all(|&j| index.group_of(j) == Some(group)));
+                    out.extend(shown.into_iter().map(Item::Entry));
+                }
+            }
+        }
+        out
+    }
+
+    fn page(cursor: Option<u64>, limit: u32) -> Page {
+        Page {
+            cursor,
+            limit: PageLimit::try_from(limit).unwrap(),
+        }
+    }
+
+    fn utc(_: LocalSecs) -> i32 {
+        0
+    }
+
+    /// A filter of severities and groups, each a bit set (empty: all), and a time window of
+    /// UTC milliseconds (the zone is UTC).
+    fn filter_of(severities: u8, groups: u8, window: (Option<i64>, Option<i64>)) -> Filter {
+        let all = [
+            Severity::Error,
+            Severity::Warning,
+            Severity::Info,
+            Severity::Noise,
+        ];
+        Filter {
+            severities: (0..4)
+                .filter(|b| severities & (1 << b) != 0)
+                .map(|b| all[b])
+                .collect(),
+            groups: (0..8u32)
+                .filter(|b| groups & (1 << b) != 0)
+                .map(GroupId::new)
+                .collect(),
+            from: window.0.map(UnixMillis::new),
+            to: window.1.map(UnixMillis::new),
+        }
+    }
+
+    /// No window most of the time; else open or closed ends around the entries' times.
+    fn window() -> impl Strategy<Value = (Option<i64>, Option<i64>)> {
+        let end = || proptest::option::of(0i64..160_000);
+        prop_oneof![1 => Just((None, None)), 2 => (end(), end())]
+    }
+
+    /// The sizes of the units `rows` are made of, in order: the milestones at an entry and
+    /// the row starting there, or a row alone.
+    fn unit_sizes(rows: &[PlannedRow]) -> Vec<usize> {
+        let mut sizes = Vec::new();
+        let mut r = 0;
+        while r < rows.len() {
+            let s = rows[r].start();
+            let marks = rows[r..]
+                .iter()
+                .take_while(|row| matches!(row, PlannedRow::Milestone(_, i) if *i == s))
+                .count();
+            let run = rows.get(r + marks).is_some_and(|row| {
+                !matches!(row, PlannedRow::Milestone(..)) && (marks == 0 || row.start() == s)
+            });
+            let size = marks + usize::from(run);
+            sizes.push(size);
+            r += size;
+        }
+        sizes
+    }
+
+    fn kinds(most: usize) -> impl Strategy<Value = Vec<u8>> {
+        proptest::collection::vec(prop_oneof![8 => 0u8..4, 1 => 4u8..6], 0..most)
+    }
+
+    proptest! {
+        /// Paged forward from the start and backward from the end, the timeline shows every
+        /// visible entry and every milestone exactly once, in order, in the same rows.
+        #[test]
+        fn both_directions_cover_each_visible_entry_once(
+            kinds in kinds(300),
+            severities in any::<u8>(),
+            groups in any::<u8>(),
+            limit in 1u32..=7,
+            server in any::<bool>(),
+            sparse in any::<bool>(),
+            window in window(),
+        ) {
+            let index = index_of(&kinds, sparse);
+            let filter = filter_of(severities, groups, window);
+            let zone = Zone(&utc);
+            let oracle = Oracle::new(&index, &filter);
+            let want = expected(&oracle, server);
+            // Only the unit a page can't do without (forward its first, backward its last)
+            // may pass the limit.
+            let limit_rows = limit as usize;
+
+            let mut forward = Vec::new();
+            let mut cursor = None;
+            for turn in 0.. {
+                prop_assert!(turn <= kinds.len() + 2, "forward paging does not end");
+                let p = plan_timeline(&index, &filter, server, page(cursor, limit), zone);
+                let first = unit_sizes(&p.rows).first().copied().unwrap_or(0);
+                prop_assert!(p.rows.len() <= limit_rows.max(first), "{:?}", p.rows);
+                let first = p.rows.first().map(PlannedRow::start);
+                prop_assert_eq!(p.prev, first.filter(|_| turn > 0));
+                forward.extend(p.rows);
+                match p.next {
+                    Some(n) => cursor = Some(n),
+                    None => break,
+                }
+            }
+            prop_assert_eq!(&items(&oracle, &forward), &want);
+
+            let mut pages = Vec::new();
+            let mut cursor = None;
+            for turn in 0.. {
+                prop_assert!(turn <= kinds.len() + 2, "backward paging does not end");
+                let p = plan_timeline_back(&index, &filter, server, page(cursor, limit), zone);
+                let last = unit_sizes(&p.rows).last().copied().unwrap_or(0);
+                prop_assert!(p.rows.len() <= limit_rows.max(last), "{:?}", p.rows);
+                prop_assert_eq!(p.next, cursor);
+                pages.push(p.rows);
+                match p.prev {
+                    Some(s) => cursor = Some(s),
+                    None => break,
+                }
+            }
+            let backward: Vec<PlannedRow> = pages.into_iter().rev().flatten().collect();
+            prop_assert_eq!(&items(&oracle, &backward), &want);
+            prop_assert_eq!(backward, forward);
+        }
+
+        /// Around an anchor: a stretch of the timeline, cut at the anchor, its row marked.
+        #[test]
+        fn around_an_anchor_cuts_there(
+            kinds in kinds(100),
+            severities in any::<u8>(),
+            groups in any::<u8>(),
+            anchor in 0u64..110,
+            before in 0u32..6,
+            limit in 1u32..=7,
+            server in any::<bool>(),
+            sparse in any::<bool>(),
+            window in window(),
+        ) {
+            let index = index_of(&kinds, sparse);
+            let filter = filter_of(severities, groups, window);
+            let zone = Zone(&utc);
+            let oracle = Oracle::new(&index, &filter);
+            let want = expected(&oracle, server);
+            let p = plan_timeline_around(
+                &index, &filter, server, anchor, before, page(None, limit), zone,
+            );
+            // The rows of the anchor's unit, which the page can't do without.
+            let split = p.anchor_row.unwrap_or(p.rows.len());
+            let head = unit_sizes(&p.rows[split..]).first().copied().unwrap_or(0);
+            prop_assert!(p.rows.len() <= (limit as usize).max(head), "{:?}", p.rows);
+            // A stretch of the timeline, in order.
+            let got = items(&oracle, &p.rows);
+            let at = got
+                .first()
+                .map_or(0, |g| want.iter().position(|w| w == g).unwrap());
+            prop_assert_eq!(&want[at..at + got.len()], got.as_slice());
+            // Cut at the anchor.
+            let ends_before = |r: &PlannedRow| match *r {
+                PlannedRow::Folded { last_index, .. } => last_index < anchor,
+                _ => r.start() < anchor,
+            };
+            prop_assert!(p.rows[..split].iter().all(ends_before), "{:?}", p);
+            prop_assert!(p.rows[split..].iter().all(|r| r.start() >= anchor), "{:?}", p);
+            let index_of_item = |w: &Item| match *w {
+                Item::Mark(_, i) | Item::Entry(i) => i,
+            };
+            let shown_from = want.iter().any(|w| index_of_item(w) >= anchor);
+            prop_assert_eq!(p.anchor_row.is_some(), shown_from);
+            // Rows before: `min(before, what the anchor's unit leaves)`, fewer only when the
+            // file has no more before them or the next unit (at most three rows) won't fit.
+            let room = (before as usize).min((limit as usize).saturating_sub(head));
+            prop_assert!(split <= room, "{:?}", p);
+            let more_before = want
+                .iter()
+                .any(|w| index_of_item(w) < p.rows.first().map_or(anchor, PlannedRow::start));
+            if more_before {
+                prop_assert!(split + 2 >= room, "{:?}", p);
+            }
+            // `prev`: the first row's start (an empty page: the anchor, cut to the end) when
+            // anything shows before it.
+            let from = p
+                .rows
+                .first()
+                .map_or(anchor.min(index.len()), PlannedRow::start);
+            let shows_before = want.iter().any(|w| index_of_item(w) < from);
+            prop_assert_eq!(p.prev, shows_before.then_some(from));
+        }
+    }
 }

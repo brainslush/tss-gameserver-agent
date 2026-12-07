@@ -92,6 +92,10 @@ pub struct GroupStats {
     pub first: Option<LocalSecs>,
     /// The time of the group's last entry with a time.
     pub last: Option<LocalSecs>,
+    /// Exact: the index of the group's first entry.
+    pub first_index: u64,
+    /// Exact: the index of the group's last entry.
+    pub last_index: u64,
     /// Entries with a time per bucket; the key is the local time divided by [`BUCKET_SECS`].
     pub buckets: BTreeMap<i64, u32>,
     /// The first [`SAMPLES`] distinct texts.
@@ -123,6 +127,8 @@ struct Stats {
     count: u64,
     first: Option<LocalSecs>,
     last: Option<LocalSecs>,
+    first_index: u64,
+    last_index: u64,
     buckets: BTreeMap<i64, u32>,
     samples: Vec<Sample>,
     /// One per placeholder of the template.
@@ -135,6 +141,8 @@ impl Stats {
             count: 0,
             first: None,
             last: None,
+            first_index: 0,
+            last_index: 0,
             buckets: BTreeMap::new(),
             samples: Vec::new(),
             values: Vec::new(),
@@ -170,6 +178,10 @@ impl Stats {
         for (top, value) in self.values.iter_mut().zip(&classified.values) {
             top.add(value, 1);
         }
+        if self.count == 0 {
+            self.first_index = index;
+        }
+        self.last_index = index;
         self.count += 1;
         if let Some(at) = entry.at {
             self.first.get_or_insert(at);
@@ -353,6 +365,8 @@ impl FileIndex {
                     count: s.count,
                     first: s.first,
                     last: s.last,
+                    first_index: s.first_index,
+                    last_index: s.last_index,
                     buckets: s.buckets.clone(),
                     samples: s.samples.clone(),
                     values: s
@@ -369,11 +383,28 @@ impl FileIndex {
             .collect()
     }
 
+    /// Every group with an entry, with the index of its first entry, by id. Takes no copy of
+    /// the stats.
+    pub fn first_indices(&self) -> impl Iterator<Item = (GroupId, u64)> + '_ {
+        self.stats
+            .iter()
+            .zip(0u32..)
+            .filter(|(s, _)| s.count > 0)
+            .map(|(s, i)| (GroupId::new(i), s.first_index))
+    }
+
     /// The severity of group `id`; `None` for an id the index doesn't have.
     #[must_use]
     pub fn severity(&self, id: GroupId) -> Option<Severity> {
         let i = usize::try_from(id.get()).ok()?;
         (i < self.stats.len()).then(|| self.grouper.severity(id))
+    }
+
+    /// The template of group `id` now; `None` for an id the index doesn't have.
+    #[must_use]
+    pub fn template(&self, id: GroupId) -> Option<String> {
+        let i = usize::try_from(id.get()).ok()?;
+        (i < self.stats.len()).then(|| self.grouper.template(id))
     }
 
     /// The group of entry `index`.
@@ -444,6 +475,12 @@ impl FileIndex {
     #[must_use]
     pub fn times(&self) -> Option<&[Option<LocalSecs>]> {
         (!self.sparse).then_some(self.times.as_slice())
+    }
+
+    /// The latest time of any entry, kept in sparse mode too.
+    #[must_use]
+    pub fn latest(&self) -> Option<LocalSecs> {
+        self.stats.iter().filter_map(|s| s.last).max()
     }
 
     /// The index dropped its per-entry offsets and times to stay in its memory budget.

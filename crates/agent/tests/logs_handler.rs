@@ -3,6 +3,8 @@
 //! tailing, tails under a storm, and every answer within one frame.
 #![allow(clippy::unwrap_used, reason = "tests")]
 
+#[path = "../../core/tests/support/generate.rs"]
+mod generate;
 mod harness;
 
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
@@ -29,11 +31,11 @@ use agent_host::{
     ServiceStatus, Watch,
 };
 use agent_protocol::{
-    Entry, FileId, Filter, Frame, LogError, LogKind, LogRef, MAX_FRAME_BYTES, Page, PageLimit,
-    Push, Request, RequestId, Response, SearchQuery, Severity, SubscriptionId, TailEnd,
-    TimelineRow, UnixMillis, encode,
+    Anchor, Direction, Entry, FileId, Filter, Frame, LogError, LogKind, LogRef, MAX_FRAME_BYTES,
+    Milestone, Page, PageLimit, Push, Request, RequestId, Response, SearchQuery, Severity,
+    SubscriptionId, TailEnd, TimelinePage, TimelineRow, UnixMillis, encode,
 };
-use harness::{HC1_DIR, PausedClock, RUNNING_RPT, actor, config, id, path};
+use harness::{COMBAT_DIR, HC1_DIR, PausedClock, RUNNING_RPT, actor, config, id, path};
 use tokio::sync::broadcast;
 
 const HC2_DIR: &str = r"C:\Games\Arma3\A3MasterTSS\Servers\hc2";
@@ -55,6 +57,8 @@ struct Hooks {
     empty: Mutex<Option<String>>,
     /// How many deletions the hook made.
     deleted: AtomicUsize,
+    /// Opens of this file (lower-cased path) are refused: access denied.
+    denied: Mutex<Option<String>>,
 }
 
 impl Hooks {
@@ -68,6 +72,10 @@ impl Hooks {
 
     fn empty_on_open(&self, file: &WinPath) {
         *self.empty.lock().unwrap() = Some(file.as_str().to_ascii_lowercase());
+    }
+
+    fn deny(&self, file: Option<&WinPath>) {
+        *self.denied.lock().unwrap() = file.map(|f| f.as_str().to_ascii_lowercase());
     }
 }
 
@@ -145,6 +153,9 @@ impl HostBackend for HookHost {
                 _ => false,
             }
         };
+        if self.hooks.denied.lock().unwrap().as_deref() == Some(name.as_str()) {
+            return Err(HostError::AccessDenied(file.to_string()));
+        }
         if delete {
             self.inner.delete(file).unwrap();
             self.hooks.deleted.fetch_add(1, Ordering::SeqCst);
@@ -346,7 +357,7 @@ fn error_of(response: &Response) -> Option<&LogError> {
 
 async fn tail(s: &Setup, log: LogRef) -> SubscriptionId {
     match s.ask(Request::Tail { log }).await {
-        Response::Tailing { subscription } => subscription,
+        Response::Tailing { subscription, .. } => subscription,
         other => panic!("{other:?}"),
     }
 }
@@ -478,6 +489,9 @@ async fn deleted_while_building_searching_tailing() {
                 log: gone,
                 filter: Filter::default(),
                 page: page(None, 10),
+                direction: Direction::Forward,
+                anchor: None,
+                before: 0,
             })
             .await;
         assert_eq!(error_of(&r), Some(&LogError::FileGone), "{r:?}");
@@ -658,6 +672,9 @@ async fn unknown_service_or_file_not_found() {
                 log: log.clone(),
                 filter: Filter::default(),
                 page: page(None, 10),
+                direction: Direction::Forward,
+                anchor: None,
+                before: 0,
             },
             Request::Expand {
                 log: log.clone(),
@@ -849,6 +866,9 @@ async fn replaced_file_answers_file_gone() {
             log: hc2(HC2_CURRENT),
             filter: filter.clone(),
             page: page(Some(3), 10),
+            direction: Direction::Forward,
+            anchor: None,
+            before: 0,
         },
         Request::Expand {
             log: hc2(HC2_CURRENT),
@@ -966,13 +986,47 @@ fn fuzz_request(
         },
     };
     let log = log.clone();
-    match n % 6 {
+    match n % 10 {
         0 => Request::Problems { log, filter },
         1 => Request::Timeline {
             log,
             filter,
             page: page(Some(cursor), 500),
+            direction: Direction::Forward,
+            anchor: None,
+            before: 0,
         },
+        6 => Request::Timeline {
+            log,
+            filter,
+            page: page(Some(cursor + 500), 500),
+            direction: Direction::Backward,
+            anchor: None,
+            before: 0,
+        },
+        7 => Request::Timeline {
+            log,
+            filter,
+            page: page(None, 500),
+            direction: Direction::Forward,
+            anchor: Some(if rng.next(2) == 0 {
+                Anchor::Index { index: cursor }
+            } else {
+                Anchor::Time {
+                    at: UnixMillis::new(
+                        1_764_806_400_000 + i64::try_from(rng.next(86_400_000)).unwrap(),
+                    ),
+                }
+            }),
+            before: u32::try_from(rng.next(500)).unwrap(),
+        },
+        8 => Request::Entries {
+            log,
+            from: cursor,
+            to: cursor + rng.next(5000),
+            page: page(None, 500),
+        },
+        9 => Request::Milestones { log },
         2 => Request::Expand {
             log,
             first_index: cursor,
@@ -1035,7 +1089,7 @@ async fn every_response_fits_frame() {
     let mut answered = std::collections::BTreeMap::<&str, usize>::new();
     let mut raw_next = Some(0);
     let mut raw_shrunk = false;
-    for n in 0..60 {
+    for n in 0..100 {
         let request = fuzz_request(n, &mut rng, &log, len, stretch, raw_next.unwrap_or(0));
         let r = s.ask(request).await;
         assert_fits(&r);
@@ -1052,12 +1106,21 @@ async fn every_response_fits_frame() {
                 "raw"
             }
             Response::Logs { .. } => "logs",
+            Response::Milestones { .. } => "milestones",
             Response::LogError { .. } | Response::Internal { .. } => panic!("{r:?}"),
             _ => "empty",
         };
         *answered.entry(kind).or_default() += 1;
     }
-    for kind in ["problems", "timeline", "expanded", "search", "raw", "logs"] {
+    for kind in [
+        "problems",
+        "timeline",
+        "expanded",
+        "search",
+        "raw",
+        "logs",
+        "milestones",
+    ] {
         assert!(
             answered.contains_key(kind),
             "no {kind} answer: {answered:?}"
@@ -1070,6 +1133,9 @@ async fn every_response_fits_frame() {
             log: log.clone(),
             filter: Filter::default(),
             page: page(Some(stretch), 500),
+            direction: Direction::Forward,
+            anchor: None,
+            before: 0,
         })
         .await;
     assert_fits(&r);
@@ -1242,6 +1308,9 @@ async fn assert_requests_masked(
                 log: log.clone(),
                 filter: Filter::default(),
                 page: page(cursor, 500),
+                direction: Direction::Forward,
+                anchor: None,
+                before: 0,
             })
             .await;
         assert_masked(&what("timeline"), &timeline);
@@ -1308,4 +1377,554 @@ async fn assert_requests_masked(
         }
         assert_masked(&what("raw"), &raw);
     }
+}
+
+// ---- Protocol 1.4: paging back, anchors, ranges, milestones, tail `from` -------------------
+
+/// RPT lines two seconds apart from 1:00:00, of two shapes in turn, so none fold.
+fn stamped(n: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    for i in 0..n {
+        let t = 3600 + 2 * i;
+        let text = if i.is_multiple_of(2) {
+            format!("Player p{i} connected")
+        } else {
+            format!("Ragdoll {i} fell over")
+        };
+        out.extend_from_slice(
+            format!("{:2}:{:02}:{:02} {text}\r\n", t / 3600, t / 60 % 60, t % 60).as_bytes(),
+        );
+    }
+    out
+}
+
+async fn len_of(s: &Setup, log: &LogRef) -> u64 {
+    s.registry
+        .open(&LogKey::from(log.clone()))
+        .await
+        .unwrap()
+        .with_index(FileIndex::len)
+}
+
+fn timeline_request(
+    log: &LogRef,
+    page: Page,
+    direction: Direction,
+    anchor: Option<Anchor>,
+    before: u32,
+) -> Request {
+    Request::Timeline {
+        log: log.clone(),
+        filter: Filter::default(),
+        page,
+        direction,
+        anchor,
+        before,
+    }
+}
+
+/// The page `request` answers, checked to fit a frame.
+async fn timeline_page(s: &Setup, request: Request) -> TimelinePage {
+    let r = s.ask(request).await;
+    assert_fits(&r);
+    match r {
+        Response::Timeline { page } => page,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Every row of the timeline, paged forward.
+async fn all_rows(s: &Setup, log: &LogRef) -> Vec<TimelineRow> {
+    let mut rows = Vec::new();
+    let mut cursor = None;
+    loop {
+        let p = timeline_page(
+            s,
+            timeline_request(log, page(cursor, 500), Direction::Forward, None, 0),
+        )
+        .await;
+        rows.extend(p.rows);
+        match p.next {
+            Some(n) => cursor = Some(n),
+            None => return rows,
+        }
+    }
+}
+
+/// The entries `from..=to` asks for, paged at `limit`; every page checked to fit a frame and
+/// to hold `limit` entries unless it is the last.
+async fn entries_of(s: &Setup, log: &LogRef, from: u64, to: u64, limit: u32) -> Vec<Entry> {
+    let mut out = Vec::new();
+    let mut cursor = None;
+    for _ in 0..100_000 {
+        let r = s
+            .ask(Request::Entries {
+                log: log.clone(),
+                from,
+                to,
+                page: page(cursor, limit),
+            })
+            .await;
+        assert_fits(&r);
+        let Response::Expanded { entries, next } = r else {
+            panic!("{r:?}");
+        };
+        if next.is_some() {
+            assert_eq!(entries.len(), limit as usize, "a short page before the end");
+        }
+        out.extend(entries);
+        match next {
+            Some(n) => cursor = Some(n),
+            None => return out,
+        }
+    }
+    panic!("entries never end");
+}
+
+/// The entry index a page starting at `row` has as its cursor.
+fn row_start(row: &TimelineRow) -> u64 {
+    match row {
+        TimelineRow::Entry { entry } => entry.index,
+        TimelineRow::Folded { first_index, .. } => *first_index,
+        TimelineRow::Milestone { index, .. } => *index,
+        TimelineRow::Unknown => panic!("an unknown row"),
+    }
+}
+
+/// Where `part` sits in `whole`, as a slice of it.
+fn position_in(whole: &[TimelineRow], part: &[TimelineRow]) -> usize {
+    (0..=whole.len() - part.len())
+        .find(|&at| whole[at..at + part.len()] == *part)
+        .unwrap_or_else(|| panic!("not a part of the timeline: {part:?}"))
+}
+
+#[tokio::test(start_paused = true)]
+async fn timeline_back_from_the_end() {
+    let s = setup_with(|h| {
+        h.append(&path(HC2_DIR, HC2_CURRENT), &stamped(300))
+            .unwrap();
+    })
+    .await;
+    settle(&s.registry).await;
+    let log = hc2(HC2_CURRENT);
+    let len = len_of(&s, &log).await;
+    let all = all_rows(&s, &log).await;
+    let back = |cursor| timeline_request(&log, page(cursor, 20), Direction::Backward, None, 0);
+    let last = timeline_page(&s, back(None)).await;
+    assert_eq!(last.rows[..], all[all.len() - 20..]);
+    assert_eq!(last.next, None);
+    assert_eq!(last.prev, Some(row_start(&last.rows[0])));
+    assert_eq!(last.bounds, Some((0, len - 1)));
+    assert_eq!(last.anchor_row, None);
+    let before = timeline_page(&s, back(last.prev)).await;
+    assert_eq!(before.rows[..], all[all.len() - 40..all.len() - 20]);
+    assert_eq!(before.next, last.prev);
+}
+
+#[tokio::test(start_paused = true)]
+async fn timeline_around_an_index_marks_the_anchor() {
+    let s = setup_with(|h| {
+        h.append(&path(HC2_DIR, HC2_CURRENT), &stamped(300))
+            .unwrap();
+    })
+    .await;
+    settle(&s.registry).await;
+    let log = hc2(HC2_CURRENT);
+    let len = len_of(&s, &log).await;
+    let all = all_rows(&s, &log).await;
+    let anchor = len - 100;
+    let p = timeline_page(
+        &s,
+        timeline_request(
+            &log,
+            page(None, 20),
+            Direction::Forward,
+            Some(Anchor::Index { index: anchor }),
+            5,
+        ),
+    )
+    .await;
+    assert_eq!(p.anchor_row, Some(5));
+    assert_eq!(row_start(&p.rows[5]), anchor);
+    assert_eq!(p.rows.len(), 20);
+    let at = position_in(&all, &p.rows);
+    assert_eq!(p.prev, Some(row_start(&all[at])));
+    assert_eq!(p.next, Some(row_start(&all[at + 20])));
+    assert_eq!(p.bounds, Some((0, len - 1)));
+    // Past the last entry, as for a time past it: the file's last page, no anchor row, even
+    // without context asked for.
+    for (index, before) in [(len, 0), (len + 7, 5)] {
+        let p = timeline_page(
+            &s,
+            timeline_request(
+                &log,
+                page(None, 20),
+                Direction::Forward,
+                Some(Anchor::Index { index }),
+                before,
+            ),
+        )
+        .await;
+        assert_eq!(p.rows[..], all[all.len() - 20..], "{index}");
+        assert_eq!((p.anchor_row, p.next), (None, None));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn timeline_around_a_time_finds_the_first_entry_at_or_after() {
+    let s = setup_with(|h| {
+        h.append(&path(HC2_DIR, HC2_CURRENT), &stamped(3000))
+            .unwrap();
+    })
+    .await;
+    settle(&s.registry).await;
+    let log = hc2(HC2_CURRENT);
+    let len = len_of(&s, &log).await;
+    let entries = entries_of(&s, &log, 0, u64::MAX, 500).await;
+    assert_eq!(entries.len() as u64, len);
+    // Inside a checkpoint block, and the first entry of one (the block before holds no entry
+    // at or after the time).
+    let targets = [len - 1500, 2048];
+    let around = |at: UnixMillis| {
+        timeline_request(
+            &log,
+            page(None, 10),
+            Direction::Forward,
+            Some(Anchor::Time { at }),
+            3,
+        )
+    };
+    for sparse in [false, true] {
+        if sparse {
+            s.registry.set_memory_cap(0);
+            assert!(s.registry.slots().iter().all(|slot| slot.sparse));
+        }
+        for k in targets {
+            let k_at = usize::try_from(k).unwrap();
+            let at = entries[k_at].at.unwrap();
+            assert!(entries[k_at - 1].at.unwrap().get() < at.get() - 1000);
+            for asked in [at, UnixMillis::new(at.get() - 1000)] {
+                let p = timeline_page(&s, around(asked)).await;
+                let row = p.anchor_row.unwrap() as usize;
+                assert_eq!(row_start(&p.rows[row]), k, "sparse: {sparse}, {asked:?}");
+                assert_eq!(row, 3);
+            }
+        }
+        // Past the last entry: the page ends at the end of the file, with no anchor row.
+        let last = entries.last().unwrap().at.unwrap();
+        let p = timeline_page(&s, around(UnixMillis::new(last.get() + 10_000))).await;
+        assert_eq!(p.anchor_row, None);
+        assert_eq!(p.next, None);
+        assert_eq!(
+            p.rows.last().map(row_start),
+            Some(len - 1),
+            "sparse: {sparse}"
+        );
+        assert_eq!(p.rows.len(), 10);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn timeline_folds_carry_template_and_severity() {
+    let texts: Vec<String> = (0..12).map(|i| format!("Ragdoll {i} fell over")).collect();
+    let s = setup_with(|h| {
+        h.append(&path(HC2_DIR, HC2_CURRENT), &lines(&texts))
+            .unwrap();
+    })
+    .await;
+    settle(&s.registry).await;
+    let log = hc2(HC2_CURRENT);
+    let Response::Problems { groups, .. } = s
+        .ask(Request::Problems {
+            log: log.clone(),
+            filter: Filter::default(),
+        })
+        .await
+    else {
+        panic!("no problems");
+    };
+    let mut folded = 0;
+    for row in all_rows(&s, &log).await {
+        if let TimelineRow::Folded {
+            group,
+            template,
+            severity,
+            ..
+        } = row
+        {
+            let g = groups.iter().find(|g| g.id == group).unwrap();
+            assert_eq!(template.as_deref(), Some(g.template.as_str()));
+            assert_eq!(severity, Some(g.severity));
+            folded += 1;
+        }
+    }
+    assert!(folded > 0, "no folded row");
+}
+
+#[tokio::test(start_paused = true)]
+async fn entries_over_a_storm_page_and_fit_the_frame() {
+    let storm = generate::generate(11, 5_000_000);
+    let s = setup_with(|h| {
+        h.append(&path(HC2_DIR, HC2_CURRENT), &storm.bytes).unwrap();
+    })
+    .await;
+    settle(&s.registry).await;
+    let log = hc2(HC2_CURRENT);
+    let len = len_of(&s, &log).await;
+    assert!(len > 50_000, "{len} entries");
+    let got = entries_of(&s, &log, 0, u64::MAX, 500).await;
+    let indices: Vec<u64> = got.iter().map(|e| e.index).collect();
+    assert_eq!(indices, (0..len).collect::<Vec<_>>());
+    // A range inside the file stops at its end.
+    let got = entries_of(&s, &log, 1000, 1999, 500).await;
+    assert_eq!(got.first().map(|e| e.index), Some(1000));
+    assert_eq!(got.last().map(|e| e.index), Some(1999));
+}
+
+#[tokio::test(start_paused = true)]
+async fn milestones_list_start_listening_and_mission() {
+    const COMBAT_OLD: &str = "arma3server_x64_2026-12-04_00-48-32.rpt";
+    let s = setup_with(|h| {
+        h.append(
+            &path(COMBAT_DIR, COMBAT_OLD),
+            b" 0:45:00 Starting mission:\r\n 0:45:01 Mission file: x\r\n",
+        )
+        .unwrap();
+    })
+    .await;
+    settle(&s.registry).await;
+    let log = log("TSS Combat Server", COMBAT_OLD);
+    // Built on its first request.
+    let mut r = s.ask(Request::Milestones { log: log.clone() }).await;
+    for _ in 0..50 {
+        if !matches!(error_of(&r), Some(LogError::Indexing { .. })) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        r = s.ask(Request::Milestones { log: log.clone() }).await;
+    }
+    assert_fits(&r);
+    let Response::Milestones { marks, omitted } = r else {
+        panic!("{r:?}");
+    };
+    assert_eq!(omitted, 0);
+    assert_eq!(marks[0].milestone, Milestone::ServerStart);
+    assert_eq!(marks[0].index, 0);
+    for want in [Milestone::Listening, Milestone::MissionLoaded] {
+        let mark = marks.iter().find(|m| m.milestone == want).unwrap();
+        assert!(mark.at.is_some(), "{mark:?}");
+    }
+    assert!(marks.windows(2).all(|w| w[0].index <= w[1].index));
+    // Where the timeline shows them.
+    let shown: Vec<(Milestone, u64, Option<UnixMillis>)> = all_rows(&s, &log)
+        .await
+        .into_iter()
+        .filter_map(|row| match row {
+            TimelineRow::Milestone {
+                milestone,
+                index,
+                at,
+            } => Some((milestone, index, at)),
+            _ => None,
+        })
+        .collect();
+    let listed: Vec<(Milestone, u64, Option<UnixMillis>)> =
+        marks.iter().map(|m| (m.milestone, m.index, m.at)).collect();
+    assert_eq!(listed, shown);
+}
+
+#[tokio::test(start_paused = true)]
+async fn tail_reports_from_and_misses_nothing() {
+    let mut s = setup().await;
+    settle(&s.registry).await;
+    let log = hc2(HC2_CURRENT);
+    let file = path(HC2_DIR, HC2_CURRENT);
+    let writer = {
+        let host = s.host.clone();
+        let file = file.clone();
+        tokio::spawn(async move {
+            for i in 0..300 {
+                host.append(&file, format!(" 1:00:00 line {i}\r\n").as_bytes())
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(7)).await;
+            }
+        })
+    };
+    let mut rng = Lcg(3);
+    // Per subscription: what the page knew (`after`) and the entries it read up to `from`.
+    let mut subs = Vec::new();
+    for _ in 0..12 {
+        let after = len_of(&s, &log).await;
+        tokio::time::sleep(Duration::from_millis(rng.next(300))).await;
+        let Response::Tailing { subscription, from } =
+            s.ask(Request::Tail { log: log.clone() }).await
+        else {
+            panic!("not tailing");
+        };
+        let from = from.unwrap();
+        assert!(from >= after, "{from} < {after}");
+        let read: Vec<u64> = if from > after {
+            entries_of(&s, &log, after, from - 1, 500)
+                .await
+                .iter()
+                .map(|e| e.index)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        subs.push((subscription, after, read));
+    }
+    writer.await.unwrap();
+    s.host.append(&file, b" 1:00:00 closing\r\n").unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let end = len_of(&s, &log).await;
+    let mut pushed = std::collections::BTreeMap::<SubscriptionId, Vec<u64>>::new();
+    while let Ok(push) = s.rx.try_recv() {
+        if let Push::Tail {
+            subscription,
+            entries,
+        } = push
+        {
+            pushed
+                .entry(subscription)
+                .or_default()
+                .extend(entries.iter().map(|e| e.index));
+        }
+    }
+    for (sub, after, read) in subs {
+        let mut seen = read;
+        seen.extend(pushed.get(&sub).into_iter().flatten());
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(
+            seen,
+            (after..end).collect::<Vec<_>>(),
+            "{sub:?} after {after}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_build_answers_unreadable() {
+    let s = setup().await;
+    settle(&s.registry).await;
+    let file = path(HC1_DIR, HC1_OLD_A);
+    s.hooks.deny(Some(&file));
+    for request in [
+        Request::Problems {
+            log: hc1(HC1_OLD_A),
+            filter: Filter::default(),
+        },
+        Request::Milestones {
+            log: hc1(HC1_OLD_A),
+        },
+        Request::Raw {
+            log: hc1(HC1_OLD_A),
+            offset: 0,
+            len: 1024,
+        },
+    ] {
+        let r = s.ask(request.clone()).await;
+        assert_eq!(
+            error_of(&r),
+            Some(&LogError::Unreadable),
+            "{request:?}: {r:?}"
+        );
+    }
+    // Asking again, once the file opens, builds it.
+    s.hooks.deny(None);
+    let r = s
+        .ask(Request::Problems {
+            log: hc1(HC1_OLD_A),
+            filter: Filter::default(),
+        })
+        .await;
+    assert!(matches!(r, Response::Problems { .. }), "{r:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn many_milestones_fit_the_frame() {
+    let texts: Vec<String> = (0..16_000)
+        .map(|i| {
+            if i % 2 == 0 {
+                "Connected to Steam servers".to_owned()
+            } else {
+                format!("Starting mission: m{i}")
+            }
+        })
+        .collect();
+    let s = setup_with(|h| {
+        h.append(&path(HC2_DIR, HC2_CURRENT), &lines(&texts))
+            .unwrap();
+    })
+    .await;
+    settle(&s.registry).await;
+    let r = s
+        .ask(Request::Milestones {
+            log: hc2(HC2_CURRENT),
+        })
+        .await;
+    assert_fits(&r);
+    let Response::Milestones { marks, omitted } = r else {
+        panic!("{r:?}");
+    };
+    assert!(omitted > 0, "{} marks, none omitted", marks.len());
+    // From the start, ascending, every kept one with its time.
+    assert!(marks.windows(2).all(|w| w[0].index < w[1].index));
+    assert!(marks.iter().all(|m| m.at.is_some()));
+    // Every appended line but the last (still open) is a mark.
+    assert!(marks.len() as u64 + omitted >= texts.len() as u64 - 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_anchor_with_nothing_shown_after_gives_the_last_page() {
+    let mut texts: Vec<String> = (0..40).map(|i| format!("Player p{i} connected")).collect();
+    texts.extend((0..20).map(|i| format!("Ragdoll {i} fell over")));
+    let s = setup_with(|h| {
+        h.append(&path(HC2_DIR, HC2_CURRENT), &lines(&texts))
+            .unwrap();
+    })
+    .await;
+    settle(&s.registry).await;
+    let log = hc2(HC2_CURRENT);
+    let len = len_of(&s, &log).await;
+    let Response::Problems { groups, .. } = s
+        .ask(Request::Problems {
+            log: log.clone(),
+            filter: Filter::default(),
+        })
+        .await
+    else {
+        panic!("no problems");
+    };
+    let players = groups
+        .iter()
+        .find(|g| g.template.starts_with("Player"))
+        .unwrap()
+        .id;
+    // The ragdolls at the end are hidden.
+    let filter = Filter {
+        groups: vec![players],
+        ..Filter::default()
+    };
+    let ask = |anchor: Option<Anchor>, p: Page| {
+        s.ask(Request::Timeline {
+            log: log.clone(),
+            filter: filter.clone(),
+            page: p,
+            direction: Direction::Backward,
+            anchor,
+            before: 0,
+        })
+    };
+    let Response::Timeline { page: last } = ask(None, page(None, 5)).await else {
+        panic!("no timeline");
+    };
+    assert_ne!(last.rows, []);
+    let anchor = Some(Anchor::Index { index: len - 10 });
+    let Response::Timeline { page: p } = ask(anchor, page(None, 5)).await else {
+        panic!("no timeline");
+    };
+    assert_eq!(p.rows, last.rows);
+    assert_eq!((p.anchor_row, p.next), (None, None));
 }

@@ -548,7 +548,7 @@ async fn rotation_ends_tail_with_next() {
     let mut s = setup().await;
     settle(&s.registry).await;
     let old = hc2(HC2_CURRENT);
-    let sub = s.registry.subscribe(&old).unwrap();
+    let sub = s.registry.subscribe(&old).unwrap().0;
     s.host.start(&id("TSS-HC2")).unwrap();
     let push = next_push(
         &mut s.rx,
@@ -581,7 +581,7 @@ async fn deletion_drops_slot_and_ends_tail() {
     let mut s = setup().await;
     settle(&s.registry).await;
     let gone = hc2(HC2_CURRENT);
-    let sub = s.registry.subscribe(&gone).unwrap();
+    let sub = s.registry.subscribe(&gone).unwrap().0;
     s.host.delete(&path(HC2_DIR, HC2_CURRENT)).unwrap();
     let push = next_push(
         &mut s.rx,
@@ -615,7 +615,7 @@ async fn updater_pushes_grouped_entries() {
     let mut s = setup().await;
     settle(&s.registry).await;
     let k = hc2(HC2_CURRENT);
-    let sub = s.registry.subscribe(&k).unwrap();
+    let sub = s.registry.subscribe(&k).unwrap().0;
     let start = s
         .registry
         .open(&k)
@@ -761,7 +761,7 @@ async fn rotation_tails_every_entry_before_it_ends() {
         .await
         .unwrap()
         .with_index(FileIndex::len);
-    let sub = s.registry.subscribe(&k).unwrap();
+    let sub = s.registry.subscribe(&k).unwrap().0;
     // Written since the last tick, then the server starts a new RPT before the next one.
     let texts: Vec<String> = (0..5).map(|i| format!("last words {i}")).collect();
     s.host
@@ -804,7 +804,9 @@ async fn subscribing_during_an_update_misses_nothing() {
         .unwrap();
     tokio::time::advance(Duration::from_secs(1)).await;
     s.gate.until_held().await;
-    let sub = s.registry.subscribe(&k).unwrap();
+    let (sub, from) = s.registry.subscribe(&k).unwrap();
+    // Nothing of this update is in the index yet: the pushes start where it ends.
+    assert_eq!(from, Some(before));
     s.gate.release();
     let mut got = Vec::new();
     while got.len() < texts.len() {
@@ -823,6 +825,57 @@ async fn subscribing_during_an_update_misses_nothing() {
     for pair in got.windows(2) {
         assert_eq!(pair[1].index, pair[0].index + 1);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn subscribing_between_a_push_and_its_send_starts_at_from() {
+    let mut s = setup().await;
+    settle(&s.registry).await;
+    let k = hc2(HC2_CURRENT);
+    let size = s.host.list_dir(&WinPath::parse(HC2_DIR).unwrap()).unwrap();
+    let size = size.iter().find(|e| e.name == HC2_CURRENT).unwrap().size;
+    let opened = s.registry.open(&k).await.unwrap();
+    let before = opened.with_index(FileIndex::len);
+    // Over one update chunk (1 MiB): the update pushes its first chunk into the index, then
+    // waits reading the second, before it sends anything to the tails.
+    s.gate.hold(HC2_CURRENT, size + 1024 * 1024);
+    let _release = ReleaseOnDrop(Arc::clone(&s.gate));
+    let texts: Vec<String> = (0..60_000)
+        .map(|i| format!("between push and send {i}"))
+        .collect();
+    s.host
+        .append(&path(HC2_DIR, HC2_CURRENT), &lines(&texts))
+        .unwrap();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    s.gate.until_held().await;
+    let (sub, from) = s.registry.subscribe(&k).unwrap();
+    let from = from.unwrap();
+    assert_eq!(from, opened.with_index(FileIndex::len));
+    assert!(
+        from > before,
+        "the first chunk is in the index: {from} <= {before}"
+    );
+    s.gate.release();
+    // The fixture's open last entry, then every appended one but the last (still open).
+    let end = before + texts.len() as u64;
+    let mut got = Vec::new();
+    while got
+        .last()
+        .is_none_or(|e: &agent_protocol::Entry| e.index + 1 < end)
+    {
+        let push = next_push(
+            &mut s.rx,
+            Duration::from_secs(5),
+            |p| matches!(p, Push::Tail { subscription, .. } if *subscription == sub),
+        )
+        .await;
+        if let Push::Tail { entries, .. } = push {
+            got.extend(entries);
+        }
+    }
+    // Exactly from `from`, no entry twice, no gap.
+    let indices: Vec<u64> = got.iter().map(|e| e.index).collect();
+    assert_eq!(indices, (from..end).collect::<Vec<_>>());
 }
 
 #[tokio::test(start_paused = true)]
@@ -885,7 +938,7 @@ async fn a_panicking_update_keeps_following() {
     let mut s = setup().await;
     settle(&s.registry).await;
     let k = hc2(HC2_CURRENT);
-    let sub = s.registry.subscribe(&k).unwrap();
+    let sub = s.registry.subscribe(&k).unwrap().0;
     s.gate.panic_next_read(HC2_CURRENT);
     let file = path(HC2_DIR, HC2_CURRENT);
     s.host.append(&file, &lines(&["one".into()])).unwrap();
@@ -913,7 +966,7 @@ async fn a_refused_open_is_not_a_deletion() {
     let mut s = setup().await;
     settle(&s.registry).await;
     let k = hc1(HC1_OLD_A);
-    let sub = s.registry.subscribe(&k).unwrap();
+    let sub = s.registry.subscribe(&k).unwrap().0;
     s.gate.deny_next_open(HC1_OLD_A);
     let first = s.registry.open(&k).await;
     assert!(
@@ -937,7 +990,7 @@ async fn deleting_an_unindexed_old_file_ends_its_tail() {
     let mut s = setup().await;
     settle(&s.registry).await;
     let k = hc1(HC1_OLD_C);
-    let sub = s.registry.subscribe(&k).unwrap();
+    let sub = s.registry.subscribe(&k).unwrap().0;
     assert_eq!(state_of(&s.registry, &k), None, "never indexed");
     s.host.delete(&path(HC1_DIR, HC1_OLD_C)).unwrap();
     let push = next_push(

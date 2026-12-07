@@ -183,3 +183,44 @@ With `from`/`to`, Problems is exact for the range:
 - Whether the monitor's follower and the updater share a read.
 - The prefilter's exact safety rules.
 - Deferred minors from #11 that touch serving (commented on #12): the Space-Saving error bound on the wire, `groups()` cloning stats, the `EntryParser` clone before `finish`, `first`/`last` by entry order. Each is either fixed here or left with a note.
+
+## Amendment: protocol 1.4
+
+For tss-page's log reader (tss-page #129). Additive: every new field is `#[serde(default)]` or a new variant, so a 1.3 page keeps working. Tag `protocol-v1.4.0` when the owner says so.
+
+A 1.3 agent answers the new requests (`Entries`, `Milestones`) with `Unsupported`. It does not reject the new Timeline fields, though: it ignores `direction`, `anchor` and `before` and answers the forward page from `page.cursor`. So the page must check the agent's minor version before it sends them.
+
+### Cursor semantics
+
+For Timeline, Expand and Entries the `Page.cursor` is an entry index. A forward cursor is the first entry of the page. A backward cursor is the entry the page ends before. The Search cursor stays opaque. `TimelinePage.next` and `prev` are cursors of this kind. Both are the start of a row, so paging never cuts a fold or a milestone.
+
+### Timeline
+
+- **`direction: Direction`** (`Forward` by default, or `Backward`). `Backward` ends right before `page.cursor`, or at the end of the file without a cursor. Ignored with an `anchor`. Paging back from the end and paging forward from the start show every visible entry and every milestone exactly once, in the same rows.
+- **`anchor: Option<Anchor>`** centres the page on a place, instead of starting at `page.cursor`:
+  - `Anchor::Index { index }`: the entry with that index.
+  - `Anchor::Time { at }`: the first entry at or after that time. On a sparse index the answer is exact: the agent reads the checkpoint block.
+  - If the anchor lies inside a folded run, or on a hidden entry, the anchor's row is the run from the anchor on, or the next visible row.
+  - An anchor at or past the end, or one with nothing visible from it on (a filter hides the file's tail), gives the last full page, with no `anchor_row`.
+- **`before: u32`** is the number of rows of context before the anchor's row, within `page.limit`. Ignored without an `anchor`. The anchor's row always fits.
+- **`TimelinePage.prev: Option<u64>`** is the cursor for the page before this one (use it with `Backward`). `None` at the start of the file. An empty page past the end still gets `prev`, so the reader can go back from there.
+- **`TimelinePage.bounds: Option<(u64, u64)>`** is the file's first and last entry index. `None` for an empty file.
+- **`TimelinePage.anchor_row: Option<u32>`** is the position in `rows` of the row holding the anchor. `None` without an anchor, or when nothing shows from the anchor on.
+- **Frame budget.** A page over the frame budget is cut by whole rows. A forward page drops rows from the end, and `next` is the first dropped row. A backward page drops rows from the front, and `prev` is the first kept row, so the rows nearest the cursor stay. An anchored page drops the rows before the anchor first, and never drops the anchor's row.
+- **`TimelineRow::Folded.template` and `severity`** carry the group's template and severity, so the page needs no group lookup per fold. Absent in a 1.3 answer.
+- **`PatternGroup.first_index` and `last_index`** are the entry indices of the group's first and last entry. They let the page jump to a group in the timeline with an `Anchor::Index`.
+
+### Entries and Milestones
+
+- **`Entries { log, from, to, page }`** answers `Response::Expanded`: the entries with index in `from..=to`, paged. It is a plain range read, ungrouped and unfiltered. A range with `from > to`, or past the end, gives an empty page with `next None`. A range that reaches past the end stops at the last entry.
+- **`Milestones { log }`** answers `Response::Milestones { marks, omitted }`. Each `MilestoneMark` has the milestone, its entry `index` and its time `at`. The marks are ascending by entry, `ServerStart` first for a server's log. They are the same milestones as the timeline's milestone rows. The answer keeps as many marks from the start as fit the frame budget; `omitted` (default 0) counts those dropped from the end.
+
+### Tail `from`
+
+`Response::Tailing` has a new `from: Option<u64>`: the index of the first entry the subscription will push; `None` when the file has no index yet (never opened, or still indexing), and the page relies on its own gap detection.
+
+The page reads `after+1..from` with `Entries` and drops duplicates by index. This is a ruling against the wording of the tss-page spec (§7.1 item 5), which says the tail first sends the entries after that index and then the live ones. Accepted by the owner on 2026-12-07. Same outcome, no gap, and no unbounded replay through the push channel during a log storm. A duplicate around subscribing is still possible, which is why the page drops by index.
+
+### Errors
+
+`LogError::Unreadable`: the file could not be opened, or its index could not be built (access denied, or a failed read while indexing). Asking again tries again. A read error on a file that is already open still answers `Timeout`, and so do a slow Problems and a slow Search.
