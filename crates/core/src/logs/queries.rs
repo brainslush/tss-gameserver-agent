@@ -886,35 +886,57 @@ impl<'a> Walk<'a> {
             .any(|(i, &g)| self.shown(i, g))
     }
 
+    /// The cursor of the page before one whose first row is `rows`' (an empty page: the one
+    /// that would start at `at`): that start, when anything shows before it.
+    fn prev(&mut self, rows: &[PlannedRow], at: u64) -> Option<u64> {
+        let from = rows
+            .first()
+            .map_or(at.min(self.range.end), PlannedRow::start);
+        self.any_before(from).then_some(from)
+    }
+
     /// The units from entry `start` on, while they fit in `limit` rows (the first always
-    /// does), and the cursor of the next page.
+    /// does), and the cursor of the next page. Stops as soon as the unit that doesn't fit
+    /// begins: walking forward, its rows are known from its first entry.
     fn forward(&mut self, start: u64, limit: usize) -> (Vec<PlannedRow>, Option<u64>) {
         let mut rows = Vec::new();
-        for unit in self.units(start..u64::MAX, false) {
-            if !rows.is_empty() && rows.len() + unit.rows() > limit {
-                return (rows, Some(unit.start()));
-            }
+        let mut units = self.units(start..u64::MAX, false);
+        while let Some(unit) = units.next() {
             unit.emit(&mut rows);
+            if let Some(after) = units.begun()
+                && rows.len() + after.rows() > limit
+            {
+                return (rows, Some(after.start()));
+            }
         }
         (rows, None)
     }
 
     /// The units that end before entry `end`, the last first, while they fit in `limit` rows
     /// (the first always does unless `strict`), ascending, and the cursor of the page before.
+    /// Walking backward a unit only gains rows, so the walk stops as soon as the one begun
+    /// is too many.
     fn backward(&mut self, end: u64, limit: usize, strict: bool) -> (Vec<PlannedRow>, Option<u64>) {
-        let mut units = Vec::new();
+        let mut taken_units = Vec::new();
         let mut taken = 0;
         let mut more = false;
-        for unit in self.units(0..end, true) {
-            if (taken > 0 || strict) && taken + unit.rows() > limit {
+        let mut units = self.units(0..end, true);
+        loop {
+            let over = |u: &Unit| (taken > 0 || strict) && taken + u.rows() > limit;
+            if units.begun().is_some_and(over) {
+                more = true;
+                break;
+            }
+            let Some(unit) = units.next() else { break };
+            if over(&unit) {
                 more = true;
                 break;
             }
             taken += unit.rows();
-            units.push(unit);
+            taken_units.push(unit);
         }
         let mut rows = Vec::with_capacity(taken);
-        for unit in units.into_iter().rev() {
+        for unit in taken_units.into_iter().rev() {
             unit.emit(&mut rows);
         }
         let prev = rows.first().map(PlannedRow::start).filter(|_| more);
@@ -954,6 +976,61 @@ impl Units<'_, '_> {
         };
         self.marks[at].iter().map(|&(i, m)| (m, i)).collect()
     }
+
+    /// Walks one entry.
+    fn step(&mut self) -> Step {
+        let i = if self.backward {
+            self.left.next_back()
+        } else {
+            self.left.next()
+        };
+        let Some((i, g)) = i.and_then(|i| Some((i, self.walk.index.group_of(i)?))) else {
+            return Step::End;
+        };
+        let mut here = self.marks_at(i);
+        let shown = self.walk.shown(i, g);
+        if here.is_empty() && !shown {
+            return Step::Walked;
+        }
+        if shown
+            && self
+                .pending
+                .as_mut()
+                .is_some_and(|u| u.extend(i, g, &mut here, self.backward))
+        {
+            return Step::Walked;
+        }
+        let unit = Unit {
+            milestones: here,
+            run: shown.then_some(Run {
+                group: g,
+                first: i,
+                last: i,
+                count: 1,
+            }),
+        };
+        match self.pending.replace(unit) {
+            Some(done) => Step::Completed(done),
+            None => Step::Walked,
+        }
+    }
+
+    /// The unit begun and not yet whole, walking to the next one if none is: `None` when the
+    /// span holds no more. Its start is final; forward, so are its rows.
+    fn begun(&mut self) -> Option<&Unit> {
+        while self.pending.is_none() && !matches!(self.step(), Step::End) {}
+        self.pending.as_ref()
+    }
+}
+
+/// What one step of [`Units`] did.
+enum Step {
+    /// The span is walked.
+    End,
+    /// The entry was hidden, joined the unit begun, or began the first one.
+    Walked,
+    /// The entry began a unit, completing this one.
+    Completed(Unit),
 }
 
 impl Iterator for Units<'_, '_> {
@@ -961,38 +1038,10 @@ impl Iterator for Units<'_, '_> {
 
     fn next(&mut self) -> Option<Unit> {
         loop {
-            let i = if self.backward {
-                self.left.next_back()
-            } else {
-                self.left.next()
-            };
-            let Some((i, g)) = i.and_then(|i| Some((i, self.walk.index.group_of(i)?))) else {
-                return self.pending.take();
-            };
-            let mut here = self.marks_at(i);
-            let shown = self.walk.shown(i, g);
-            if here.is_empty() && !shown {
-                continue;
-            }
-            if shown
-                && self
-                    .pending
-                    .as_mut()
-                    .is_some_and(|u| u.extend(i, g, &mut here, self.backward))
-            {
-                continue;
-            }
-            let unit = Unit {
-                milestones: here,
-                run: shown.then_some(Run {
-                    group: g,
-                    first: i,
-                    last: i,
-                    count: 1,
-                }),
-            };
-            if let Some(done) = self.pending.replace(unit) {
-                return Some(done);
+            match self.step() {
+                Step::End => return self.pending.take(),
+                Step::Completed(done) => return Some(done),
+                Step::Walked => {}
             }
         }
     }
@@ -1015,7 +1064,8 @@ fn limit_of(page: Page) -> usize {
 ///   of [`CHECKPOINT_EVERY`] entries by the checkpoints' times.
 /// - `next` is `None` when the last row reaches the end of what the index holds: asking
 ///   again later shows the last run grown.
-/// - `prev` is the first row's start when anything shows before it.
+/// - `prev` is the first row's start when anything shows before it; on an empty page, the
+///   cursor (cut to the end of the index) when anything shows before that.
 #[must_use]
 pub fn plan_timeline(
     index: &FileIndex,
@@ -1025,11 +1075,9 @@ pub fn plan_timeline(
     zone: Zone,
 ) -> TimelinePlan {
     let mut walk = Walk::new(index, filter, server, zone);
-    let (rows, next) = walk.forward(page.cursor.unwrap_or(0), limit_of(page));
-    let prev = rows
-        .first()
-        .map(PlannedRow::start)
-        .filter(|&s| walk.any_before(s));
+    let start = page.cursor.unwrap_or(0);
+    let (rows, next) = walk.forward(start, limit_of(page));
+    let prev = walk.prev(&rows, start);
     TimelinePlan {
         reads: reads(index, &rows),
         rows,
@@ -1072,7 +1120,8 @@ pub fn plan_timeline_back(
 /// The anchor's row is the run from the anchor on: inside a run, the part before the anchor
 /// is a row of its own; on a hidden entry, it is the next visible row. `anchor_row` is its
 /// place, `None` when nothing shows from the anchor on (an anchor past the end). `prev` is
-/// the first row's start when anything shows before it; `next` is the forward half's.
+/// the first row's start (on an empty page, the anchor cut to the end of the index) when
+/// anything shows before it; `next` is the forward half's.
 #[must_use]
 pub fn plan_timeline_around(
     index: &FileIndex,
@@ -1087,8 +1136,8 @@ pub fn plan_timeline_around(
     let limit = limit_of(page);
     let head = walk
         .units(anchor..u64::MAX, false)
-        .next()
-        .map_or(0, |u| u.rows());
+        .begun()
+        .map_or(0, Unit::rows);
     let room = limit
         .saturating_sub(head)
         .min(usize::try_from(before).unwrap_or(usize::MAX));
@@ -1100,10 +1149,7 @@ pub fn plan_timeline_around(
     let (ahead, next) = walk.forward(anchor, limit - rows.len());
     let anchor_row = (!ahead.is_empty()).then_some(rows.len());
     if rows.is_empty() {
-        prev = ahead
-            .first()
-            .map(PlannedRow::start)
-            .filter(|&s| walk.any_before(s));
+        prev = walk.prev(&ahead, anchor);
     }
     rows.extend(ahead);
     TimelinePlan {
@@ -1445,6 +1491,27 @@ mod tests {
         }
     }
 
+    /// The sizes of the units `rows` are made of, in order: the milestones at an entry and
+    /// the row starting there, or a row alone.
+    fn unit_sizes(rows: &[PlannedRow]) -> Vec<usize> {
+        let mut sizes = Vec::new();
+        let mut r = 0;
+        while r < rows.len() {
+            let s = rows[r].start();
+            let marks = rows[r..]
+                .iter()
+                .take_while(|row| matches!(row, PlannedRow::Milestone(_, i) if *i == s))
+                .count();
+            let run = rows.get(r + marks).is_some_and(|row| {
+                !matches!(row, PlannedRow::Milestone(..)) && (marks == 0 || row.start() == s)
+            });
+            let size = marks + usize::from(run);
+            sizes.push(size);
+            r += size;
+        }
+        sizes
+    }
+
     fn kinds(most: usize) -> impl Strategy<Value = Vec<u8>> {
         proptest::collection::vec(prop_oneof![8 => 0u8..4, 1 => 4u8..6], 0..most)
     }
@@ -1465,15 +1532,17 @@ mod tests {
             let filter = filter_of(severities, groups);
             let zone = Zone(&utc);
             let want = expected(&index, &filter, server);
-            // One milestone and its row may pass the limit: at most two at entry 0.
-            let most = limit as usize + 2;
+            // Only the unit a page can't do without (forward its first, backward its last)
+            // may pass the limit.
+            let limit_rows = limit as usize;
 
             let mut forward = Vec::new();
             let mut cursor = None;
             for turn in 0.. {
                 prop_assert!(turn <= kinds.len() + 2, "forward paging does not end");
                 let p = plan_timeline(&index, &filter, server, page(cursor, limit), zone);
-                prop_assert!(p.rows.len() <= most, "{:?}", p.rows);
+                let first = unit_sizes(&p.rows).first().copied().unwrap_or(0);
+                prop_assert!(p.rows.len() <= limit_rows.max(first), "{:?}", p.rows);
                 let first = p.rows.first().map(PlannedRow::start);
                 prop_assert_eq!(p.prev, first.filter(|_| turn > 0));
                 forward.extend(p.rows);
@@ -1489,7 +1558,8 @@ mod tests {
             for turn in 0.. {
                 prop_assert!(turn <= kinds.len() + 2, "backward paging does not end");
                 let p = plan_timeline_back(&index, &filter, server, page(cursor, limit), zone);
-                prop_assert!(p.rows.len() <= most, "{:?}", p.rows);
+                let last = unit_sizes(&p.rows).last().copied().unwrap_or(0);
+                prop_assert!(p.rows.len() <= limit_rows.max(last), "{:?}", p.rows);
                 prop_assert_eq!(p.next, cursor);
                 pages.push(p.rows);
                 match p.prev {
@@ -1520,7 +1590,10 @@ mod tests {
             let p = plan_timeline_around(
                 &index, &filter, server, anchor, before, page(None, limit), zone,
             );
-            prop_assert!(p.rows.len() <= limit as usize + 2, "{:?}", p.rows);
+            // The rows of the anchor's unit, which the page can't do without.
+            let split = p.anchor_row.unwrap_or(p.rows.len());
+            let head = unit_sizes(&p.rows[split..]).first().copied().unwrap_or(0);
+            prop_assert!(p.rows.len() <= (limit as usize).max(head), "{:?}", p.rows);
             // A stretch of the timeline, in order.
             let got = items(&index, &filter, &p.rows);
             let at = got
@@ -1528,21 +1601,35 @@ mod tests {
                 .map_or(0, |g| want.iter().position(|w| w == g).unwrap());
             prop_assert_eq!(&want[at..at + got.len()], got.as_slice());
             // Cut at the anchor.
-            let split = p.anchor_row.unwrap_or(p.rows.len());
             let ends_before = |r: &PlannedRow| match *r {
                 PlannedRow::Folded { last_index, .. } => last_index < anchor,
                 _ => r.start() < anchor,
             };
             prop_assert!(p.rows[..split].iter().all(ends_before), "{:?}", p);
             prop_assert!(p.rows[split..].iter().all(|r| r.start() >= anchor), "{:?}", p);
-            prop_assert!(split <= before as usize);
-            let shown_from = want.iter().any(|w| match *w {
-                Item::Mark(_, i) | Item::Entry(i) => i >= anchor,
-            });
+            let index_of_item = |w: &Item| match *w {
+                Item::Mark(_, i) | Item::Entry(i) => i,
+            };
+            let shown_from = want.iter().any(|w| index_of_item(w) >= anchor);
             prop_assert_eq!(p.anchor_row.is_some(), shown_from);
-            // `prev` when the page doesn't start at the first thing shown.
-            let first = p.rows.first().map(PlannedRow::start);
-            prop_assert_eq!(p.prev, first.filter(|_| at > 0));
+            // Rows before: `min(before, what the anchor's unit leaves)`, fewer only when the
+            // file has no more before them or the next unit (at most three rows) won't fit.
+            let room = (before as usize).min((limit as usize).saturating_sub(head));
+            prop_assert!(split <= room, "{:?}", p);
+            let more_before = want
+                .iter()
+                .any(|w| index_of_item(w) < p.rows.first().map_or(anchor, PlannedRow::start));
+            if more_before {
+                prop_assert!(split + 2 >= room, "{:?}", p);
+            }
+            // `prev`: the first row's start (an empty page: the anchor, cut to the end) when
+            // anything shows before it.
+            let from = p
+                .rows
+                .first()
+                .map_or(anchor.min(index.len()), PlannedRow::start);
+            let shows_before = want.iter().any(|w| index_of_item(w) < from);
+            prop_assert_eq!(p.prev, shows_before.then_some(from));
         }
     }
 }

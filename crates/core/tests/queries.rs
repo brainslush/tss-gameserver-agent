@@ -1290,6 +1290,44 @@ fn anchor_past_the_end_has_no_anchor_row() {
 }
 
 #[test]
+fn empty_pages_past_the_end_lead_back() {
+    let bytes = storm();
+    let index = index(&steady(), &bytes, None);
+    let end = index.len();
+    // No context asked for: the page is empty, but the file is not.
+    let plan = plan_timeline_around(
+        &index,
+        &Filter::default(),
+        true,
+        end + 7,
+        0,
+        page(None, 10),
+        zone(),
+    );
+    assert_eq!(plan.rows, []);
+    assert_eq!(
+        (plan.prev, plan.next, plan.anchor_row),
+        (Some(end), None, None)
+    );
+    let plan = plan_timeline(
+        &index,
+        &Filter::default(),
+        true,
+        page(Some(end + 7), 10),
+        zone(),
+    );
+    assert_eq!(plan.rows, []);
+    assert_eq!((plan.prev, plan.next), (Some(end), None));
+    // Paging back from there shows the last rows.
+    let back = plan_timeline_back(&index, &Filter::default(), true, page(plan.prev, 1), zone());
+    assert_eq!(back.rows.last().map(PlannedRow::start), Some(end - 1));
+    // An empty file has nothing before.
+    let empty = FileIndex::new(&steady());
+    let plan = plan_timeline(&empty, &Filter::default(), true, page(Some(3), 10), zone());
+    assert_eq!((plan.prev, plan.next), (None, None));
+}
+
+#[test]
 fn resolve_time_dense_is_exact() {
     let bytes = timed(3000);
     let all = entries(&bytes, anchor());
