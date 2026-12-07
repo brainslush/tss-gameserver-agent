@@ -204,8 +204,11 @@ where
                 let stubs = stubs(
                     index,
                     plan.rows.iter().filter_map(|row| match row {
-                        PlannedRow::Entry(_, group) => Some(*group),
-                        PlannedRow::Folded { .. } | PlannedRow::Milestone(..) => None,
+                        PlannedRow::Entry(at, group) => Some((*group, *at)),
+                        PlannedRow::Folded {
+                            group, first_index, ..
+                        } => Some((*group, *first_index)),
+                        PlannedRow::Milestone(..) => None,
                     }),
                 );
                 (plan, stubs)
@@ -238,7 +241,7 @@ where
                 let (reads, next) = plan_expand(index, first_index, last_index, page);
                 let stub = index
                     .group_of(first_index)
-                    .and_then(|g| Some(group_stub(g, index.severity(g)?)));
+                    .and_then(|g| Some(group_stub(g, index.severity(g)?, first_index)));
                 (reads, next, stub)
             });
             let Some(stub) = stub else {
@@ -394,16 +397,21 @@ fn planned_len(plan: &SearchPlan) -> u64 {
         .unwrap_or(0)
 }
 
-/// The id and severity of each group in `ids`, as `to_wire_entry` needs them.
+/// The id, severity and template of each group in `ids` (with an entry of it), as
+/// `to_wire_entry` and the folded rows need them.
 fn stubs(
     index: &agent_core::patterns::FileIndex,
-    ids: impl Iterator<Item = GroupId>,
+    ids: impl Iterator<Item = (GroupId, u64)>,
 ) -> Vec<GroupStats> {
-    let mut ids: Vec<GroupId> = ids.collect();
+    let mut ids: Vec<(GroupId, u64)> = ids.collect();
     ids.sort_unstable();
-    ids.dedup();
+    ids.dedup_by_key(|(g, _)| *g);
     ids.into_iter()
-        .filter_map(|g| Some(group_stub(g, index.severity(g)?)))
+        .filter_map(|(g, at)| {
+            let mut stub = group_stub(g, index.severity(g)?, at);
+            stub.template = index.template(g)?;
+            Some(stub)
+        })
         .collect()
 }
 

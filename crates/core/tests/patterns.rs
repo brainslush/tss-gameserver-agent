@@ -1082,3 +1082,28 @@ fn collapsed_placeholders_backfill_inexact() {
         [vec![("a".to_owned(), 1, true), ("b".to_owned(), 1, true)]]
     );
 }
+
+#[test]
+fn group_positions_are_exact() {
+    let generated = generate::generate(7, 20_000_000);
+    let mut dense = index(&PatternsConfig::default(), &generated.bytes, None);
+    let check = |index: &FileIndex| {
+        let groups = index.groups();
+        let storms = groups
+            .iter()
+            .filter(|g| g.severity == Severity::Error)
+            .count();
+        assert_eq!(storms, 3);
+        for g in &groups {
+            let at: Vec<u64> = (0..index.len())
+                .filter(|&i| index.group_of(i) == Some(g.id))
+                .collect();
+            assert_eq!(g.first_index, at[0], "{}", g.template);
+            assert_eq!(g.last_index, *at.last().unwrap(), "{}", g.template);
+        }
+    };
+    check(&dense);
+    // Sparse mode keeps them.
+    dense.make_sparse();
+    check(&dense);
+}

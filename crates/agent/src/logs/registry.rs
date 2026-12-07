@@ -1553,7 +1553,7 @@ where
                 .iter()
                 .map(|(i, _)| {
                     let id = index.group_of(*i)?;
-                    Some(group_stub(id, index.severity(id)?))
+                    Some(group_stub(id, index.severity(id)?, *i))
                 })
                 .collect()
         };
@@ -1684,8 +1684,9 @@ fn advance<H: HostBackend>(
     }
 }
 
-/// The stats of a group as `to_wire_entry` needs them: its id and severity.
-pub(crate) fn group_stub(id: wire::GroupId, severity: wire::Severity) -> GroupStats {
+/// The stats of a group as `to_wire_entry` needs them: its id and severity; `at` is the
+/// index of the entry it stands in for, its first and last. No template.
+pub(crate) fn group_stub(id: wire::GroupId, severity: wire::Severity, at: u64) -> GroupStats {
     GroupStats {
         id,
         template: String::new(),
@@ -1693,6 +1694,8 @@ pub(crate) fn group_stub(id: wire::GroupId, severity: wire::Severity) -> GroupSt
         count: 0,
         first: None,
         last: None,
+        first_index: at,
+        last_index: at,
         buckets: BTreeMap::new(),
         samples: Vec::new(),
         values: Vec::new(),

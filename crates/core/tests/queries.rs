@@ -972,3 +972,71 @@ fn golden_timeline() {
         insta::assert_snapshot!(name, render(&p));
     }
 }
+
+#[test]
+fn problems_carry_positions_in_range() {
+    let bytes = timed(5000);
+    let all = entries(&bytes, anchor());
+    let dense = index(&steady(), &bytes, anchor());
+    let mut sparse = index(&steady(), &bytes, anchor());
+    sparse.make_sparse();
+    let from = utc_ms(all[1234].at.unwrap()) + 500;
+    let to = utc_ms(all[3456].at.unwrap());
+    let ranged = Filter {
+        from: Some(UnixMillis::new(from)),
+        to: Some(UnixMillis::new(to)),
+        ..Filter::default()
+    };
+    for filter in [&ranged, &Filter::default()] {
+        let mut want: HashMap<GroupId, (u64, u64)> = HashMap::new();
+        for (i, e) in all.iter().enumerate() {
+            let ms = e.at.map(utc_ms);
+            let inside = filter.from.is_none() && filter.to.is_none()
+                || ms.is_some_and(|ms| ms >= from && ms <= to);
+            if inside {
+                let g = dense.group_of(i as u64).unwrap();
+                want.entry(g).or_insert((i as u64, 0)).1 = i as u64;
+            }
+        }
+        assert!(want.len() >= 3);
+        for index in [&dense, &sparse] {
+            let (groups, _) = problems_of(index, &bytes, filter, usize::MAX);
+            let got: HashMap<GroupId, (u64, u64)> = groups
+                .iter()
+                .map(|g| (g.id, (g.first_index.unwrap(), g.last_index.unwrap())))
+                .collect();
+            assert_eq!(got, want, "sparse: {}", index.is_sparse());
+        }
+    }
+}
+
+#[test]
+fn folded_rows_carry_template_and_severity() {
+    let bytes = lines(&[
+        "player 1 connected",
+        "mission loaded in 10 ms",
+        "mission loaded in 20 ms",
+        "mission loaded in 30 ms",
+        "Error: object 4 not found",
+        "Error: object 5 not found",
+    ]);
+    let idx = index(&steady(), &bytes, None);
+    let groups = idx.groups();
+    let page = timeline(&idx, &bytes, &Filter::default(), false, page(None, 200));
+    let mut folded = 0;
+    for row in &page.rows {
+        if let TimelineRow::Folded {
+            group,
+            template,
+            severity,
+            ..
+        } = row
+        {
+            let g = &groups[group.get() as usize];
+            assert_eq!(template.as_deref(), Some(g.template.as_str()));
+            assert_eq!(*severity, Some(g.severity));
+            folded += 1;
+        }
+    }
+    assert!(folded > 0, "no folded rows on the page");
+}

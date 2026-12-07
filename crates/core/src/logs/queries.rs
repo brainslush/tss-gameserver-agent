@@ -153,6 +153,9 @@ struct Row<'a> {
     count: u64,
     first: Option<LocalSecs>,
     last: Option<LocalSecs>,
+    /// The group's first and last entry counted.
+    first_index: u64,
+    last_index: u64,
     buckets: Vec<u32>,
     samples: Vec<String>,
 }
@@ -313,6 +316,10 @@ impl<'a> RangeScan<'a> {
                 continue;
             }
             let t = &mut self.tally[s];
+            if t.count == 0 {
+                t.first_index = *i;
+            }
+            t.last_index = *i;
             t.count += 1;
             if let Some(at) = e.at {
                 t.first = Some(t.first.map_or(at, |f| f.min(at)));
@@ -405,6 +412,8 @@ impl<'a> RangeScan<'a> {
                     count: t.count,
                     first: t.first,
                     last: t.last,
+                    first_index: t.first_index,
+                    last_index: t.last_index,
                     buckets,
                     samples: samples(g, |i| {
                         window.contains(sample_times.get(&i).copied().flatten())
@@ -442,6 +451,8 @@ fn whole<'a>(groups: &'a [GroupStats], filter: &Filter) -> Vec<Row<'a>> {
                 count: g.count,
                 first: g.first,
                 last: g.last,
+                first_index: g.first_index,
+                last_index: g.last_index,
                 buckets,
                 samples: samples(g, |_| true),
             }
@@ -455,6 +466,8 @@ struct Tally {
     count: u64,
     first: Option<LocalSecs>,
     last: Option<LocalSecs>,
+    first_index: u64,
+    last_index: u64,
 }
 
 /// Rows exact for `window`, from `entries()`: `(index, (group, time))` per entry, walked twice
@@ -478,11 +491,15 @@ where
         pass.get(slot(g)).copied().unwrap_or(false) && window.contains(at)
     };
     let mut tally = vec![Tally::default(); groups.len()];
-    for (_, (g, at)) in entries() {
+    for (i, (g, at)) in entries() {
         if !counted(g, at) {
             continue;
         }
         let t = &mut tally[slot(g)];
+        if t.count == 0 {
+            t.first_index = i;
+        }
+        t.last_index = i;
         t.count += 1;
         if let Some(at) = at {
             t.first = Some(t.first.map_or(at, |f| f.min(at)));
@@ -528,6 +545,8 @@ where
             count: t.count,
             first: t.first,
             last: t.last,
+            first_index: t.first_index,
+            last_index: t.last_index,
             buckets,
             samples: samples(g, |i| window.contains(time_of(i))),
         })
@@ -583,8 +602,8 @@ fn fit(mut rows: Vec<Row>, zone: Zone, budget: usize) -> (Vec<PatternGroup>, u64
                 count: r.count,
                 first: r.first.map(|t| zone.utc(t)),
                 last: r.last.map(|t| zone.utc(t)),
-                first_index: None,
-                last_index: None,
+                first_index: Some(r.first_index),
+                last_index: Some(r.last_index),
                 buckets: r.buckets,
                 samples: Vec::new(),
                 values: r.stats.values.clone(),
@@ -923,8 +942,8 @@ pub fn fill_timeline(
                 last_index,
                 first: at(first_index),
                 last: at(last_index),
-                template: None,
-                severity: None,
+                template: stats_of(groups, group).map(|g| g.template.clone()),
+                severity: stats_of(groups, group).map(|g| g.severity),
             }),
             PlannedRow::Milestone(milestone, index) => Some(TimelineRow::Milestone {
                 milestone,
