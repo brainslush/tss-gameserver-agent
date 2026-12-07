@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::control::{Action, ControlError, OperationAction, OperationResult, Target};
 use crate::logs::{
-    Entry, Filter, LogError, LogFileInfo, LogRef, Page, PatternGroup, SearchPage, SearchQuery,
-    TailEnd, TimelinePage,
+    Anchor, Direction, Entry, Filter, LogError, LogFileInfo, LogRef, MilestoneMark, Page,
+    PatternGroup, SearchPage, SearchQuery, TailEnd, TimelinePage,
 };
 use crate::state::{A2sInfo, DriftWarning, ServiceStatus, Snapshot};
 use crate::{
@@ -97,6 +97,14 @@ pub enum Request {
         #[serde(default)]
         filter: Filter,
         page: Page,
+        #[serde(default)]
+        direction: Direction,
+        /// Centre the page on this place instead of starting at `page.cursor`.
+        #[serde(default)]
+        anchor: Option<Anchor>,
+        /// Rows of context before the anchor.
+        #[serde(default)]
+        before: u32,
     },
     /// The entries behind a folded timeline row.
     Expand {
@@ -106,6 +114,17 @@ pub enum Request {
         #[serde(default)]
         last_index: Option<u64>,
         page: Page,
+    },
+    /// The entries with index in `from..=to`, answered by [`Response::Expanded`].
+    Entries {
+        log: LogRef,
+        from: u64,
+        to: u64,
+        page: Page,
+    },
+    /// Where the milestones sit in the file.
+    Milestones {
+        log: LogRef,
     },
     Search {
         log: LogRef,
@@ -156,6 +175,9 @@ pub enum Response {
     Timeline {
         page: TimelinePage,
     },
+    Milestones {
+        marks: Vec<MilestoneMark>,
+    },
     Expanded {
         entries: Vec<Entry>,
         next: Option<u64>,
@@ -172,6 +194,9 @@ pub enum Response {
     },
     Tailing {
         subscription: SubscriptionId,
+        /// Index of the first entry the subscription will push.
+        #[serde(default)]
+        from: Option<u64>,
     },
     Untailed,
     LogError {

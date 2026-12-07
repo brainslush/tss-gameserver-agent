@@ -16,7 +16,7 @@ pub struct ProtocolVersion {
 
 impl ProtocolVersion {
     /// The version this crate speaks.
-    pub const CURRENT: Self = Self { major: 1, minor: 3 };
+    pub const CURRENT: Self = Self { major: 1, minor: 4 };
 
     /// Whether two peers with these versions can talk: the same major version.
     #[must_use]

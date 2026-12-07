@@ -102,7 +102,11 @@ impl From<PageLimit> for u32 {
     }
 }
 
-/// Where a page starts (an opaque cursor from the previous page) and how long it is.
+/// Where a page starts and how long it is.
+///
+/// For Timeline, Expand and Entries the cursor is an entry index: a forward cursor is the
+/// first entry of the page, a backward cursor is the entry the page ends before. The Search
+/// cursor stays opaque.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Page {
     #[serde(default)]
@@ -113,6 +117,23 @@ pub struct Page {
 impl Page {
     /// The largest page.
     pub const MAX_LIMIT: u32 = 500;
+}
+
+/// Which way a timeline page extends from its cursor or anchor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    #[default]
+    Forward,
+    Backward,
+}
+
+/// A place in the file a timeline page is centred on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "anchor", rename_all = "snake_case")]
+pub enum Anchor {
+    Index { index: u64 },
+    Time { at: UnixMillis },
 }
 
 /// A text search over the raw file.
@@ -149,6 +170,12 @@ pub struct PatternGroup {
     pub first: Option<UnixMillis>,
     #[serde(default)]
     pub last: Option<UnixMillis>,
+    /// Entry index of the group's first entry.
+    #[serde(default)]
+    pub first_index: Option<u64>,
+    /// Entry index of the group's last entry.
+    #[serde(default)]
+    pub last_index: Option<u64>,
     /// Counts per time bucket, oldest first, for the sparkline.
     #[serde(default)]
     pub buckets: Vec<u32>,
@@ -190,6 +217,15 @@ pub enum Milestone {
     Unknown,
 }
 
+/// Where a milestone sits in the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MilestoneMark {
+    pub milestone: Milestone,
+    pub index: u64,
+    #[serde(default)]
+    pub at: Option<UnixMillis>,
+}
+
 /// One row of the timeline view.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "row", rename_all = "snake_case")]
@@ -207,6 +243,11 @@ pub enum TimelineRow {
         first: Option<UnixMillis>,
         #[serde(default)]
         last: Option<UnixMillis>,
+        /// The group's template, so the row needs no separate group lookup.
+        #[serde(default)]
+        template: Option<String>,
+        #[serde(default)]
+        severity: Option<Severity>,
     },
     Milestone {
         milestone: Milestone,
@@ -224,6 +265,15 @@ pub struct TimelinePage {
     pub rows: Vec<TimelineRow>,
     #[serde(default)]
     pub next: Option<u64>,
+    /// Cursor for the page before this one; `None` at the start of the file.
+    #[serde(default)]
+    pub prev: Option<u64>,
+    /// The file's first and last entry index.
+    #[serde(default)]
+    pub bounds: Option<(u64, u64)>,
+    /// Position in `rows` of the row holding the requested anchor.
+    #[serde(default)]
+    pub anchor_row: Option<u32>,
 }
 
 /// A page of search hits.
@@ -264,6 +314,8 @@ pub enum LogError {
         message: String,
     },
     Timeout,
+    /// The file's index could not be built.
+    Unreadable,
     /// The file's index isn't ready yet; ask again shortly.
     Indexing {
         /// How much of the file is indexed so far, `0..=100`.

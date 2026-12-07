@@ -938,6 +938,7 @@ fn render(page: &TimelinePage) -> String {
                 last_index,
                 first,
                 last,
+                ..
             } => writeln!(
                 out,
                 "folded {first_index:>3}..={last_index:<3} g{:<3} x{count} @{}..{}",

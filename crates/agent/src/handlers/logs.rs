@@ -82,7 +82,9 @@ where
         let answer = match request {
             Request::ListLogs { service } => self.list(&service).await,
             Request::Problems { log, filter } => self.problems(log, filter).await,
-            Request::Timeline { log, filter, page } => self.timeline(log, filter, page).await,
+            Request::Timeline {
+                log, filter, page, ..
+            } => self.timeline(log, filter, page).await,
             Request::Expand {
                 log,
                 first_index,
@@ -135,7 +137,10 @@ where
     fn tail(&self, log: LogRef) -> Result<Response, LogError> {
         self.check(&log.service)?;
         let subscription = self.registry.subscribe(&LogKey::from(log))?;
-        Ok(Response::Tailing { subscription })
+        Ok(Response::Tailing {
+            subscription,
+            from: None,
+        })
     }
 
     async fn problems(&self, log: LogRef, filter: Filter) -> Result<Response, LogError> {

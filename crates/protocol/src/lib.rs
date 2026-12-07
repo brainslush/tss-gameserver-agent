@@ -22,9 +22,9 @@ pub use ids::{
     SubscriptionId,
 };
 pub use logs::{
-    Entry, Filter, LogError, LogFileInfo, LogKind, LogRef, Milestone, Page, PageLimit,
-    PageLimitError, PatternGroup, PlaceholderValues, SearchPage, SearchQuery, Severity, TailEnd,
-    TimelinePage, TimelineRow, ValueCount,
+    Anchor, Direction, Entry, Filter, LogError, LogFileInfo, LogKind, LogRef, Milestone,
+    MilestoneMark, Page, PageLimit, PageLimitError, PatternGroup, PlaceholderValues, SearchPage,
+    SearchQuery, Severity, TailEnd, TimelinePage, TimelineRow, ValueCount,
 };
 pub use state::{
     A2sInfo, DriftWarning, HcState, InstanceStatus, RunState, ServiceRole, ServiceState,

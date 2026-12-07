@@ -583,6 +583,8 @@ fn fit(mut rows: Vec<Row>, zone: Zone, budget: usize) -> (Vec<PatternGroup>, u64
                 count: r.count,
                 first: r.first.map(|t| zone.utc(t)),
                 last: r.last.map(|t| zone.utc(t)),
+                first_index: None,
+                last_index: None,
                 buckets: r.buckets,
                 samples: Vec::new(),
                 values: r.stats.values.clone(),
@@ -921,6 +923,8 @@ pub fn fill_timeline(
                 last_index,
                 first: at(first_index),
                 last: at(last_index),
+                template: None,
+                severity: None,
             }),
             PlannedRow::Milestone(milestone, index) => Some(TimelineRow::Milestone {
                 milestone,
@@ -948,6 +952,9 @@ pub fn fill_timeline(
     TimelinePage {
         rows: rows.into_iter().map(|(_, r)| r).collect(),
         next,
+        prev: None,
+        bounds: None,
+        anchor_row: None,
     }
 }
 

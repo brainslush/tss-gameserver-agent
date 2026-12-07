@@ -76,7 +76,10 @@ where
                 | Request::Raw { .. }
                 | Request::Tail { .. }
                 | Request::Untail { .. }) => logs.handle(request).await,
-                Request::Unknown => Response::Unsupported,
+                // Task 5 answers Entries and Milestones.
+                Request::Entries { .. } | Request::Milestones { .. } | Request::Unknown => {
+                    Response::Unsupported
+                }
             }
         }
     }

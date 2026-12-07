@@ -29,8 +29,8 @@ use agent_host::{
     ServiceStatus, Watch,
 };
 use agent_protocol::{
-    Entry, FileId, Filter, Frame, LogError, LogKind, LogRef, MAX_FRAME_BYTES, Page, PageLimit,
-    Push, Request, RequestId, Response, SearchQuery, Severity, SubscriptionId, TailEnd,
+    Direction, Entry, FileId, Filter, Frame, LogError, LogKind, LogRef, MAX_FRAME_BYTES, Page,
+    PageLimit, Push, Request, RequestId, Response, SearchQuery, Severity, SubscriptionId, TailEnd,
     TimelineRow, UnixMillis, encode,
 };
 use harness::{HC1_DIR, PausedClock, RUNNING_RPT, actor, config, id, path};
@@ -346,7 +346,7 @@ fn error_of(response: &Response) -> Option<&LogError> {
 
 async fn tail(s: &Setup, log: LogRef) -> SubscriptionId {
     match s.ask(Request::Tail { log }).await {
-        Response::Tailing { subscription } => subscription,
+        Response::Tailing { subscription, .. } => subscription,
         other => panic!("{other:?}"),
     }
 }
@@ -478,6 +478,9 @@ async fn deleted_while_building_searching_tailing() {
                 log: gone,
                 filter: Filter::default(),
                 page: page(None, 10),
+                direction: Direction::Forward,
+                anchor: None,
+                before: 0,
             })
             .await;
         assert_eq!(error_of(&r), Some(&LogError::FileGone), "{r:?}");
@@ -658,6 +661,9 @@ async fn unknown_service_or_file_not_found() {
                 log: log.clone(),
                 filter: Filter::default(),
                 page: page(None, 10),
+                direction: Direction::Forward,
+                anchor: None,
+                before: 0,
             },
             Request::Expand {
                 log: log.clone(),
@@ -849,6 +855,9 @@ async fn replaced_file_answers_file_gone() {
             log: hc2(HC2_CURRENT),
             filter: filter.clone(),
             page: page(Some(3), 10),
+            direction: Direction::Forward,
+            anchor: None,
+            before: 0,
         },
         Request::Expand {
             log: hc2(HC2_CURRENT),
@@ -972,6 +981,9 @@ fn fuzz_request(
             log,
             filter,
             page: page(Some(cursor), 500),
+            direction: Direction::Forward,
+            anchor: None,
+            before: 0,
         },
         2 => Request::Expand {
             log,
@@ -1070,6 +1082,9 @@ async fn every_response_fits_frame() {
             log: log.clone(),
             filter: Filter::default(),
             page: page(Some(stretch), 500),
+            direction: Direction::Forward,
+            anchor: None,
+            before: 0,
         })
         .await;
     assert_fits(&r);
@@ -1242,6 +1257,9 @@ async fn assert_requests_masked(
                 log: log.clone(),
                 filter: Filter::default(),
                 page: page(cursor, 500),
+                direction: Direction::Forward,
+                anchor: None,
+                before: 0,
             })
             .await;
         assert_masked(&what("timeline"), &timeline);
